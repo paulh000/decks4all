@@ -669,6 +669,17 @@ static void screenshot(const char *path) {
     od2_log("test: screenshot %s", path);
 }
 
+/* test checks (OD2_SCRIPT): each logs "check: ... ok" or "FAIL"; a FAIL makes the
+ * test run exit with status 1, so `make test` stops */
+static double g_mark[2];                          /* A.mark: a deck's position */
+static int    g_check_fail, g_silent_seen;        /* failed checks; silent blocks so far */
+static float  g_d3_max, g_d3_x[2][3];             /* the master's largest 3rd difference: a click */
+static void check(int ok, const char *fmt, ...) {
+    char b[256]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    od2_log("check: %s %s", b, ok ? "ok" : "FAIL");
+    if (!ok) g_check_fail++;
+}
+
 static void run_cmd(const char *c) {
     Deck *d = NULL;
     if (c[0] == 'A' && c[1] == '.') { d = &g_eng.deck[0]; c += 2; }
@@ -684,6 +695,12 @@ static void run_cmd(const char *c) {
         else if (IS("keylock")) deck_keylock_toggle(d);
         else if (IS("tempo")) deck_tempo_nudge(d, v - d->tempo);
         else if (IS("jog")) d->jog = (float)v;
+        else if (IS("mark")) g_mark[d->id] = d->pos;                  /* A.mark, then A.moved=MS[/TOL] */
+        else if (IS("moved")) {
+            const char *sl = strchr(eq + 1, '/'); double tol = sl ? atof(sl + 1) : 0.01;
+            double ms = d->track ? (d->pos - g_mark[d->id]) * 1000.0 / d->track->rate : 0;
+            check(fabs(ms - v) <= tol, "%c moved %+.3f ms since the mark (expected %+.3f +- %.3f)", 'A' + d->id, ms, v, tol);
+        }
         else if (IS("filter")) { d->filter = (float)v; d->fx_amt[0] = v > 0 ? (float)v : 0; d->fx_amt[1] = v < 0 ? (float)-v : 0; }
         else if (IS("vol")) d->volume = (float)v;
         else if (IS("seek")) deck_seek_seconds(d, v);
@@ -734,6 +751,11 @@ static void run_cmd(const char *c) {
         while (*p && mn < 64) { char *e2; long x = strtol(p, &e2, 16); if (e2 == p) break; mb[mn++] = (uint8_t)x; p = e2; while (*p == ' ' || *p == '_') p++; }
         mapping_midi_inject(mb, mn);
     }
+    else if (IS("clicks")) {                          /* clicks=MAX: no jump in the sound since the last check */
+        check(g_d3_max <= v, "largest 3rd difference since the last check %.6f (a click is above %.6f)", g_d3_max, v);
+        g_d3_max = 0;
+    }
+    else if (IS("dropouts")) check(g_silent_seen <= (int)v, "silent blocks while playing so far: %d (at most %d)", g_silent_seen, (int)v);
     else if (IS("autogain")) { g_set.ag_on = (int)v; g_eng.ag_on = (int)v; }
     else if (IS("mautogain")) { g_set.mg_on = (int)v; g_eng.mg_on = (int)v; }
     else if (IS("mgain")) master_manual((float)v);
@@ -867,13 +889,14 @@ static int run_test(void) {
         }
     apply_pending_cues();
 
-    char script[4096]; snprintf(script, sizeof script, "%s", envs("OD2_SCRIPT", ""));
-    struct { double t; char c[256]; } cmds[128]; int nc = 0;
-    for (char *tok = strtok(script, ","); tok && nc < 128; tok = strtok(NULL, ",")) {
+    static char script[65536]; snprintf(script, sizeof script, "%s", envs("OD2_SCRIPT", ""));
+    static struct { double t; char c[256]; } cmds[2048]; int nc = 0;   /* a scripted scratch: one per block */
+    for (char *tok = strtok(script, ","); tok && nc < 2048; tok = strtok(NULL, ",")) {
         char *col = strchr(tok, ':'); if (!col) continue;
         *col = 0; cmds[nc].t = atof(tok); snprintf(cmds[nc].c, sizeof cmds[nc].c, "%s", col + 1); nc++;
     }
     double dur = envf("OD2_SECONDS", 10);
+    int want_clicks = strstr(envs("OD2_SCRIPT", ""), "clicks=") != NULL;   /* the click check costs: only when asked */
     FILE *wav = getenv("OD2_WAV") ? fopen(getenv("OD2_WAV"), "wb") : NULL;
     if (wav) { char h[44] = {0}; fwrite(h, 1, 44, wav); }
     int arr_ch = envi("OD2_ARR_CH", 2);
@@ -881,8 +904,14 @@ static int run_test(void) {
     if (arr) { char h[44] = {0}; fwrite(h, 1, 44, arr); }
     static float buf[4096 * 2]; static int16_t s16[4096 * 2];
     double t = 0, next_log = 0; int ci = 0; long frames_out = 0; int silent_blocks = 0, playing_blocks = 0;
+    const char *wallm = getenv("OD2_TEST_WALL");     /* "mac44": callbacks as a Mac runs 512 @ 44.1 kHz */
+    long blk_k = 0;
     while (t < dur) {
-        while (ci < nc && cmds[ci].t <= t) run_cmd(cmds[ci++].c);
+        double wall = t;                              /* the wall clock this block is rendered at */
+        if (wallm && !strcmp(wallm, "mac44")) wall = ceil(blk_k * (double)blk / g_eng.rate / 0.0106667 - 1e-9) * 0.0106667;
+        blk_k++;
+        while (ci < nc && cmds[ci].t <= wall) { engine_test_stamp(cmds[ci].t); run_cmd(cmds[ci++].c); }
+        engine_test_wall(wall);
         editor_poll();
         mapping_midi_poll();
         static int was_playing[2];
@@ -897,7 +926,16 @@ static int run_test(void) {
         }
         float pk = 0;
         for (int i = 0; i < 2 * blk; i++) { float v = buf[i]; if (fabsf(v) > pk) pk = fabsf(v); s16[i] = (int16_t)lrintf(v * 32767); }
-        if (g_eng.deck[0].playing || g_eng.deck[1].playing) { playing_blocks++; if (pk < 1e-4f) silent_blocks++; }
+        int aud = 0;                               /* a deck held still under the hand is silent on purpose */
+        for (int k = 0; k < 2; k++) aud |= g_eng.deck[k].playing && !deck_jog_held(&g_eng.deck[k]);
+        if (aud) { playing_blocks++; if (pk < 1e-4f) silent_blocks++; }
+        g_silent_seen = silent_blocks;
+        for (int i = 0; i < blk && want_clicks; i++)  /* a click: the sound's 3rd difference jumps */
+            for (int c = 0; c < 2; c++) {
+                float x = buf[2 * i + c], *h = g_d3_x[c], d3 = fabsf(x - 3 * h[0] + 3 * h[1] - h[2]);
+                if (d3 > g_d3_max) g_d3_max = d3;
+                h[2] = h[1]; h[1] = h[0]; h[0] = x;
+            }
         if (wav) fwrite(s16, 2, (size_t)(2 * blk), wav);
         if (arr) {                                    /* the device-arranged output, OD2_WAV_ARR channels */
             static float ab[4096 * 8]; static int16_t a16[4096 * 8];
@@ -942,7 +980,8 @@ static int run_test(void) {
     }
     library_close();
     engine_close();
-    return 0;
+    if (g_check_fail) od2_log("test: %d check(s) FAILED", g_check_fail);
+    return g_check_fail ? 1 : 0;
 }
 
 /* ---- device -------------------------------------------------------------- */

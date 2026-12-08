@@ -238,6 +238,20 @@ typedef struct Deck {
     float   jog_v1, jog_v2;       /* audio thread: platter speed in counts/s, two smoothing stages */
     _Atomic uint64_t jog_t0, jog_tsum;  /* OD2_DEBUG_JOG: arrival time of the oldest counts not taken yet, */
     _Atomic int jog_tn;                 /* and of all of them (sum, count), for the latency log */
+    _Atomic int jog_per_turn;     /* MIDI jog wheel: counts per turn (mapping per_turn=; 0 = 2400) */
+    _Atomic unsigned jq_w;        /* MIDI jog wheel: each message's counts with its arrival time, for */
+    unsigned jq_r;                /*   scratching (the MIDI thread fills jq, the audio thread reads it) */
+    struct { uint64_t t; int c; } jq[256];
+    int     scr;                  /* audio thread: SCR_* -- the platter under the hand, search, letting go */
+    double  jh_t[64], jh_c[64];   /* scratch: the hand's recent path: (arrival time, counts so far) */
+    int     jh_n, jh_i;           /* scratch: points kept, the newest */
+    double  scr_base, scr_m;      /* scratch: target where the path is at 0 counts; target now (frames) */
+    double  scr_dm, scr_m1, scr_mf;  /* scratch: target step per frame and end of this sub-block; smoothed */
+    double  scr_v;                /* scratch: the record's speed (filter state) */
+    float   scr_rel;              /* scratch: frames left letting go */
+    int     scr_xf;               /* scratch: fade back into key lock next */
+    float   scr_g1, scr_g2;       /* scratch: level, two smoothing stages (a record held still fades out) */
+    int     scr_still;            /* scratch: frames the record has been still */
     _Atomic int spin_req;         /* UI: bump to start a backspin (playing decks only) */
     int     spin_seen, spin;      /* audio thread: last request handled, spin running */
     float   spin_t, spin_v0;      /* seconds into the spin, speed it started from */
@@ -394,6 +408,9 @@ void    deck_tempo_nudge(Deck *d, double delta);    /* user tempo change */
 void    deck_jog_turn(Deck *d, int counts);         /* MIDI jog wheel turned (2400 counts = one turn); any thread */
 void    deck_jog_touch(Deck *d, int on);            /* MIDI jog wheel: platter touched / let go; any thread */
 int     deck_jog_latency(double *mean_ms, double *max_ms);  /* OD2_DEBUG_JOG: since the last call; messages */
+int     deck_jog_held(const Deck *d);               /* the platter held still: silent on purpose (tests) */
+void    engine_test_wall(double s);                 /* tests: the wall clock of the next render (offline) */
+void    engine_test_stamp(double s);                /* tests: the arrival time of the MIDI injected next */
 void    deck_tempo_reset(Deck *d);
 void    deck_beat_jump(Deck *d, int beats);
 void    deck_seek_seconds(Deck *d, double s);
@@ -531,6 +548,7 @@ typedef struct {
     uint8_t type, ch, num;        /* type 0 none, 1 note, 2 CC */
     uint8_t rel, rev;             /* relative actions: REL_* style, direction reversed */
     float   scale, carry;         /* relative actions: counts per step (0 = 1), fraction not sent yet */
+    uint16_t per_turn;            /* jog wheels: the controller's counts per turn (0 = 2400) */
 } MidiBind;
 /* three pad layers: plain, SELECT held, START held */
 enum { LAYER_PLAIN, LAYER_SELECT, LAYER_START, NLAYERS };

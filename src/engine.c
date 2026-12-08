@@ -487,8 +487,12 @@ static void jog_smooth(Deck *d, int counts, int n) {
     d->jog_v2 += (d->jog_v1 - d->jog_v2) * a;
     if (fabsf(d->jog_v1) + fabsf(d->jog_v2) < 1e-3f) d->jog_v1 = d->jog_v2 = 0;   /* at rest: exact, no denormals */
 }
-static double jog_bend(const Deck *d) {              /* exactly 1 when the jog is at rest */
-    double b = JOG_NUDGE * d->jog_v2 / JOG_PER_TURN;
+static int jog_per_turn(Deck *d) {                  /* the controller's counts per turn (mapping) */
+    int pt = atomic_load_explicit(&d->jog_per_turn, memory_order_relaxed);
+    return pt > 0 ? pt : (int)JOG_PER_TURN;
+}
+static double jog_bend(Deck *d) {                    /* exactly 1 when the jog is at rest */
+    double b = JOG_NUDGE * d->jog_v2 / jog_per_turn(d);
     if (b > JOG_BEND_MAX) b = JOG_BEND_MAX; if (b < -JOG_BEND_MAX) b = -JOG_BEND_MAX;
     return 1 + b;
 }
@@ -513,24 +517,237 @@ static void jog_stat_take(Deck *d) {
     if (mx > atomic_load_explicit(&g_jl_max_us, memory_order_relaxed)) atomic_store_explicit(&g_jl_max_us, (unsigned)mx, memory_order_relaxed);
 }
 
+/* ---- scratch: the platter under the hand (VINYL) ---------------------------------
+ * While JOG TOUCH is held the record follows the hand. Every jog message comes
+ * with its arrival time (deck_jog_turn, on the MIDI thread), so the audio thread
+ * knows the hand's path -- counts so far against time -- and plays it back a
+ * short, steady delay behind (audio_clock(): one audio callback plus how late
+ * callbacks have been coming, ~1.5 ms more for the MIDI): the record moves as the
+ * hand did, however unevenly the callbacks run (on a Mac they come in bursts).
+ * One turn (the mapping's per_turn counts) = one record turn at 33 1/3 rpm =
+ * SCR_TURN_S of music. The target along that path is smoothed once (SCR_LPF)
+ * and the playhead follows it through an alpha-beta filter run every sample
+ * (as in Mixxx's jog scratching), critically damped with SCR_TAU: the speed
+ * changes smoothly, and when the hand stops the playhead lands exactly where the
+ * wheel says. It plays through the reverse-capable resampler, key lock off while
+ * touched (the switch to and from key lock crossfades over a sub-block). While
+ * the record moves the level stays put, so a turn back passes smoothly through
+ * zero speed; held still for SCR_HOLD, the stuck sample fades out (two smooth
+ * stages of SCR_FADE) and fades back in when the record moves: a still hand is
+ * silence, not a held value. Touching a playing deck brakes it to a stop under
+ * the hand; letting go ramps back to playing speed in SCR_RELEASE (as CDJs and
+ * OpenDeck do), a paused deck stays where the hand left it (SCR_SEARCH: it comes
+ * to rest, then fades out). */
+#define SCR_TURN_S   1.8          /* seconds of music per turn: 60 / 33 1/3 */
+#define SCR_TAU      0.010        /* seconds: how closely the record follows the hand */
+#define SCR_LPF      0.006        /* seconds: smoothing of the hand's path (count steps) */
+#define SCR_RELEASE  0.030        /* seconds back to playing speed after letting go */
+#define SCR_QUIET    0.02         /* slower than this, the record counts as still */
+#define SCR_HOLD     0.040        /* seconds still before the held sample fades out */
+#define SCR_FADE     0.003        /* seconds, each of the two fade stages */
+enum { SCR_OFF, SCR_HAND, SCR_SEARCH, SCR_RELEASING };
+
+/* The audio clock: when the callback being rendered starts, in performance-counter
+ * ticks, smoothed (callbacks come early and late; a Mac runs them in bursts), and
+ * how far it gets ahead of the wall clock -- the delay the hand's path is played
+ * back with. Offline (tests) the wall clock is the one the test sets. */
+static double   g_tpf, g_lead, g_delay;   /* ticks per output frame; recent most lead; path delay */
+static uint64_t g_aclk, g_apred, g_sub_t; /* this callback's start; the next one, predicted; this sub-block */
+static uint64_t g_vwall, g_vstamp;        /* tests: the wall clock of this render; MIDI arrival time */
+static void audio_clock(uint64_t wall, int frames) {
+    int64_t err = (int64_t)(wall - g_apred), big = (int64_t)(0.05 * g_tpf * g_eng.rate);
+    if (!g_aclk || err > big || err < -big) g_aclk = wall;                /* start, or lost: take it as it is */
+    else g_aclk = g_apred + (int64_t)(err * 0.02);
+    g_apred = g_aclk + (uint64_t)(frames * g_tpf);
+    double lead = (double)(int64_t)(g_apred - wall);                     /* audio rendered ahead of now */
+    g_lead = lead > g_lead ? lead : g_lead * 0.998 + lead * 0.002;
+    g_delay = g_lead + 0.0015 * g_tpf * g_eng.rate;
+}
+static inline uint64_t jog_now(void) { return g_eng.offline ? g_vstamp : SDL_GetPerformanceCounter(); }
+void engine_test_wall(double s) { g_vwall = (uint64_t)(s * SDL_GetPerformanceFrequency()); }
+void engine_test_stamp(double s) { g_vstamp = (uint64_t)(s * SDL_GetPerformanceFrequency()); }
+
+/* the hand's path: counts so far at time h, straight lines between the messages */
+static double hand_counts(const Deck *d, double h) {
+    int i = d->jh_i;
+    if (h >= d->jh_t[i]) return d->jh_c[i];                         /* the newest (or the hand is still) */
+    for (int k = 1; k < d->jh_n; k++) {
+        int j = (i - k) & 63, j1 = (j + 1) & 63;
+        if (h >= d->jh_t[j]) {
+            double dt = d->jh_t[j1] - d->jh_t[j];
+            return dt > 0 ? d->jh_c[j] + (d->jh_c[j1] - d->jh_c[j]) * (h - d->jh_t[j]) / dt : d->jh_c[j1];
+        }
+    }
+    return d->jh_c[(i - d->jh_n + 1) & 63];                         /* before the oldest point kept */
+}
+static void hand_add(Deck *d, double t, double c) {
+    if (t < d->jh_t[d->jh_i]) t = d->jh_t[d->jh_i];                 /* time never runs back */
+    d->jh_i = (d->jh_i + 1) & 63;
+    if (d->jh_n < 64) d->jh_n++;
+    d->jh_t[d->jh_i] = t; d->jh_c[d->jh_i] = c;
+}
+
+/* each sub-block, before rendering: what the platter does now; the target's path */
+static void scr_update(Deck *d, int touch, int jc, int n, double total) {
+    const double w = 1.0 / (SCR_TAU * g_eng.rate);
+    int start = 0;
+    switch (d->scr) {
+    case SCR_OFF:       start = touch; break;                         /* the hand lands */
+    case SCR_RELEASING: start = touch; break;                         /* caught again */
+    case SCR_SEARCH:    if (touch) d->scr = SCR_HAND; else if (d->playing) d->scr = SCR_OFF; break;   /* PLAY: on from here */
+    case SCR_HAND:
+        if (!touch) {                                                 /* let go */
+            if (d->playing) { d->scr = SCR_RELEASING; d->scr_rel = (float)(SCR_RELEASE * g_eng.rate); d->scr_v = d->cur_speed; }
+            else d->scr = SCR_SEARCH;
+        }
+        break;
+    }
+    if (start) {
+        double s0 = d->scr == SCR_RELEASING ? d->scr_v : d->playing ? d->cur_speed : 0;
+        d->spin = 0;                                                  /* a backspin is caught too */
+        d->scr_base = d->scr_m = d->scr_mf = d->pos + s0 / w;         /* braking now, the record rests there */
+        d->scr_v = -s0;                                               /* so that the speed starts at s0 */
+        d->scr_dm = 0;
+        /* the hand's path starts one delay back; messages that came in since then belong to it */
+        double h0 = (double)g_sub_t - g_delay;
+        unsigned wq = atomic_load_explicit(&d->jq_w, memory_order_acquire), r = wq;
+        while (wq - r < 200 && (double)d->jq[(r - 1) & 255].t > h0) r--;
+        d->jq_r = r;
+        d->jh_n = 1; d->jh_i = 0; d->jh_t[0] = h0; d->jh_c[0] = 0;
+        d->jog_v1 = d->jog_v2 = 0;                                    /* no nudge left over */
+        if (d->scr == SCR_OFF) d->scr_g1 = d->scr_g2 = d->playing ? 1.f : 0.f;   /* paused: fades in */
+        d->scr_still = 0;
+        d->scr = touch ? SCR_HAND : SCR_SEARCH;
+    }
+    if (d->scr == SCR_HAND || d->scr == SCR_SEARCH) {
+        unsigned wq = atomic_load_explicit(&d->jq_w, memory_order_acquire);
+        if (wq - d->jq_r > 256) d->jq_r = wq - 256;                   /* fell behind: keep what is there */
+        const double rest = 0.010 * g_tpf * g_eng.rate;               /* after a pause, a turn took ~10 ms */
+        for (; d->jq_r != wq; d->jq_r++) {
+            double t = (double)d->jq[d->jq_r & 255].t, c = d->jh_c[d->jh_i] + d->jq[d->jq_r & 255].c;
+            if (t - d->jh_t[d->jh_i] > 2 * rest) hand_add(d, t - rest, d->jh_c[d->jh_i]);
+            hand_add(d, t, c);
+        }
+        /* where the hand was one delay ago, at the end of this sub-block: the target there */
+        double m1 = d->scr_base + hand_counts(d, (double)g_sub_t + n * g_tpf - g_delay) * (SCR_TURN_S * d->track->rate / jog_per_turn(d));
+        if (m1 < 0) { d->scr_base -= m1; m1 = 0; }                   /* a record has two ends: the hand slips */
+        else if (m1 > total) { d->scr_base -= m1 - total; m1 = total; }
+        d->scr_dm = (m1 - d->scr_m) / n; d->scr_m1 = m1;
+    }
+}
+
+/* the scratch's level for one frame at `speed`: full while the record moves, the
+ * held sample fades out once it has been still for SCR_HOLD */
+static inline float scr_level(Deck *d, double speed) {
+    if (fabs(speed) < SCR_QUIET && d->scr != SCR_RELEASING) d->scr_still++; else d->scr_still = 0;
+    float to = d->scr_still > SCR_HOLD * g_eng.rate ? 0.f : 1.f, a = (float)(1.0 / (SCR_FADE * g_eng.rate));
+    d->scr_g1 += (to - d->scr_g1) * a;
+    d->scr_g2 += (d->scr_g1 - d->scr_g2) * a;
+    return d->scr_g2;
+}
+
+/* one output frame of the scratch: the speed (source frames per output frame) */
+static inline double scr_step(Deck *d, double target) {
+    if (d->scr == SCR_RELEASING) {                                    /* straight back to playing speed */
+        if (d->scr_rel > 1) { d->scr_v += (target - d->scr_v) / d->scr_rel; d->scr_rel -= 1; }
+        else { d->scr_v = target; d->scr_rel = 0; }
+        return d->scr_v;
+    }
+    d->scr_m += d->scr_dm;                                            /* along the hand's path */
+    d->scr_mf += (d->scr_m - d->scr_mf) * (1.0 / (SCR_LPF * g_eng.rate));
+    const double w = 1.0 / (SCR_TAU * g_eng.rate);
+    double e = d->scr_mf - d->pos;                                    /* alpha-beta: follow it */
+    d->scr_v += w * w * e;
+    return d->scr_v + 2 * w * e;
+}
+
+/* key lock output for n frames at `speed` (advances the time-stretcher): the sound
+ * a touch fades out of (the main key lock loop in deck_render is the same) */
+static void ws_render(Deck *d, float *o, int n, double speed) {
+    for (int i = 0; i < n; i++) {
+        if (d->ws.out_read >= d->ws.out_avail) ws_step(d, speed);
+        o[2 * i]     = d->ws.out[2 * d->ws.out_read];
+        o[2 * i + 1] = d->ws.out[2 * d->ws.out_read + 1];
+        d->ws.out_read++;
+    }
+}
+
+/* plain output from `pos` at a steady `speed`, without moving the deck: the sound a
+ * switch to key lock fades out of (rare: plain reads, stems included) */
+static void rs_tail(const Track *t, double pos, double speed, float *o, int n) {
+    for (int i = 0; i < n; i++, pos += speed) {
+        int64_t ip = (int64_t)floor(pos);
+        float fr = (float)(pos - ip);
+        for (int ch = 0; ch < 2; ch++) {
+            float y0 = track_sample(t, ip - 1, ch), y1 = track_sample(t, ip, ch);
+            float y2 = track_sample(t, ip + 1, ch), y3 = track_sample(t, ip + 2, ch);
+            float a = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
+            float b = y0 - 2.5f * y1 + 2.f * y2 - 0.5f * y3;
+            float c = -0.5f * y0 + 0.5f * y2;
+            o[2 * i + ch] = ((a * fr + b) * fr + c) * fr + y1;
+        }
+    }
+}
+
+/* one sub-block of the scratch: speed and level per frame, read with the same cubic
+ * as the plain path (plain reads: only while scratching), fading in from key lock */
+static void scr_render(Deck *d, const Track *t, float *o, int n, double total, double old_speed, double target) {
+    float xt[SUB * 2]; int xf = 0;
+    if (d->ws_active) { ws_render(d, xt, n, old_speed); xf = 1; d->ws_active = 0; }   /* key lock -> the hand */
+    double speed = old_speed;
+    for (int i = 0; i < n; i++) {
+        speed = scr_step(d, target);
+        float g = scr_level(d, speed);
+        int64_t ip = (int64_t)floor(d->pos);
+        float fr = (float)(d->pos - ip);
+        for (int ch = 0; ch < 2; ch++) {
+            float y0 = track_sample(t, ip - 1, ch), y1 = track_sample(t, ip, ch);
+            float y2 = track_sample(t, ip + 1, ch), y3 = track_sample(t, ip + 2, ch);
+            float a = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
+            float b = y0 - 2.5f * y1 + 2.f * y2 - 0.5f * y3;
+            float c = -0.5f * y0 + 0.5f * y2;
+            o[2 * i + ch] = (((a * fr + b) * fr + c) * fr + y1) * g;
+        }
+        d->pos += speed;
+        if (d->pos < 0) d->pos = 0; else if (d->pos > total) d->pos = total;   /* the record just ends */
+    }
+    if (xf)                                             /* the time-stretcher's sound fades into the hand's */
+        for (int i = 0; i < n; i++) {
+            float w = 0.5f - 0.5f * cosf((float)M_PI * (i + 1) / n);        /* no corners: no tick */
+            o[2 * i] = xt[2 * i] * (1 - w) + o[2 * i] * w; o[2 * i + 1] = xt[2 * i + 1] * (1 - w) + o[2 * i + 1] * w;
+        }
+    d->cur_speed = speed;
+    if (d->scr != SCR_RELEASING) d->scr_m = d->scr_m1;            /* exactly, no rounding piling up */
+    if (d->scr == SCR_RELEASING && d->scr_rel <= 0 && d->scr_g2 > 0.9999f) { d->scr = SCR_OFF; d->scr_xf = d->keylock; }   /* playing again */
+    else if (d->scr != SCR_RELEASING && d->scr_dm == 0 && fabs(d->scr_m - d->scr_mf) < 1e-3 && fabs(d->scr_m - d->pos) < 1e-3 && fabs(speed) < 1e-5) {
+        d->pos = d->scr_mf = d->scr_m; d->scr_v = 0; d->cur_speed = 0;   /* at rest, exactly where the wheel says */
+        if (d->scr == SCR_SEARCH && d->scr_g2 < 1e-4f) d->scr = SCR_OFF;   /* search done, faded out: paused here */
+    }
+}
+
 static void deck_render(Deck *d, float *o, int n) {
     memset(o, 0, sizeof(float) * 2 * n);
     /* MIDI jog wheel: the counts since the last block, taken before anything can
      * return, so turns made with no track loaded never pile up */
     int jc = atomic_exchange_explicit(&d->jog_counts, 0, memory_order_relaxed);
     if (g_eng.jog_stats && (jc || atomic_load_explicit(&d->jog_tn, memory_order_relaxed))) jog_stat_take(d);
-    jog_smooth(d, jc, n);
+    int touch = atomic_load_explicit(&d->jog_touch, memory_order_relaxed);
     Track *t = d->track;
-    if (!t || atomic_load_explicit(&t->frames_ready, memory_order_acquire) == 0) return;
-    int64_t total = total_frames(t);
+    int have = t && atomic_load_explicit(&t->frames_ready, memory_order_acquire) != 0;
+    int64_t total = have ? total_frames(t) : 0;
+    /* the platter touched: scratch; else a nudge */
+    if (have && (touch || d->scr)) scr_update(d, touch, jc, n, (double)total);
+    else { d->scr = SCR_OFF; jog_smooth(d, jc, n); }
+    if (!have) return;
     int done = atomic_load_explicit(&t->decode_state, memory_order_acquire) == 1;
+    double old_speed = d->cur_speed;
 
     /* backspin: the platter is flicked backwards (0.06 s), then slows to a
      * stop with friction (1.4 s in all) and the deck pauses there */
     int req = atomic_load_explicit(&d->spin_req, memory_order_relaxed);
     if (req != d->spin_seen) {
         d->spin_seen = req;
-        if (d->playing) { d->spin = 1; d->spin_t = 0; d->spin_v0 = d->cur_speed > 0 ? (float)d->cur_speed : 1.f; }
+        if (d->playing && !d->scr) { d->spin = 1; d->spin_t = 0; d->spin_v0 = d->cur_speed > 0 ? (float)d->cur_speed : 1.f; }
     }
     if (d->spin && !d->playing) d->spin = 0;              /* PLAY pressed during the spin */
 
@@ -554,10 +771,12 @@ static void deck_render(Deck *d, float *o, int n) {
     }
 
     float j = d->jog, aj = fabsf(j);
-    int scrub = !d->playing && aj > 0.10f;
-    if (!d->playing && !scrub) { d->ws_active = 0; d->cur_speed = 0; return; }
+    int scr = d->scr != SCR_OFF;                          /* the jog scratches / searches: speed per frame */
+    int scrub = !d->playing && aj > 0.10f && !scr;
+    if (!d->playing && !scrub && !scr) { d->ws_active = 0; d->cur_speed = 0; return; }
 
     double speed; float gain = 1.f;
+    if (scr) { scr_render(d, t, o, n, (double)total, old_speed, (1 + d->tempo) * d->pll); goto declick; }
     if (d->spin) {
         const float T = 1.4f, A = 0.06f, V = 3.0f;
         float t = d->spin_t;
@@ -585,20 +804,33 @@ static void deck_render(Deck *d, float *o, int n) {
     d->cur_speed = speed;
 
     if (d->keylock && !scrub && !d->spin) {
-        if (!d->ws_active) { ws_reset(&d->ws, d->pos); d->ws_active = 1; }
+        float xt[SUB * 2]; int xf = 0;
+        if (!d->ws_active) {
+            if (d->scr_xf) {                                  /* back from a scratch: fade out of the plain sound */
+                rs_tail(t, d->pos, speed, xt, n); xf = 1;     /* into a time-stretcher already overlapping */
+                ws_reset(&d->ws, d->pos - WS_HS * speed); ws_step(d, speed); d->ws.out_read = d->ws.out_avail;
+                d->scr_xf = 0;
+            } else ws_reset(&d->ws, d->pos);
+            d->ws_active = 1;
+        }
         for (int i = 0; i < n; i++) {
             if (d->ws.out_read >= d->ws.out_avail) ws_step(d, speed);
             o[2 * i]     = d->ws.out[2 * d->ws.out_read];
             o[2 * i + 1] = d->ws.out[2 * d->ws.out_read + 1];
             d->ws.out_read++;
         }
+        if (xf)                                           /* the scratch's plain sound fades into key lock */
+            for (int i = 0; i < n; i++) {
+                float w = 0.5f - 0.5f * cosf((float)M_PI * (i + 1) / n);
+                o[2 * i] = xt[2 * i] * (1 - w) + o[2 * i] * w; o[2 * i + 1] = xt[2 * i + 1] * (1 - w) + o[2 * i + 1] * w;
+            }
         /* audible position: output sample k of a step maps to base + k*speed,
          * and in_pos = base + WS_HS*speed, so what is sounding now is: */
         d->pos = d->ws.in_pos - (d->ws.out_avail - d->ws.out_read) * speed;
         if (d->pos < 0) d->pos = 0;
         if (done && d->ws.in_pos >= total) { d->playing = 0; d->cue_preview = 0; d->pos = (double)total; d->ws_active = 0; d->cur_speed = 0; atomic_fetch_add(&d->jumps, 1); }
     } else {
-        d->ws_active = 0;
+        d->ws_active = 0; d->scr_xf = 0;
         int64_t ready = atomic_load_explicit(&t->frames_ready, memory_order_acquire);
         for (int i = 0; i < n; i++) {
             double p = d->pos;
@@ -654,6 +886,7 @@ static void deck_render(Deck *d, float *o, int n) {
             }
         }
     }
+declick:
     /* de-click after jumps */
     if (d->declick < 1.f) {
         for (int i = 0; i < n; i++) {
@@ -678,7 +911,7 @@ static void sync_update(Deck *d, Deck *lead) {
     if (tempo > d->range) tempo = d->range;
     if (tempo < -d->range) tempo = -d->range;
     d->tempo = tempo;
-    if (mult != 1 || !d->playing || !lead->playing || d->loop_on || d->spin || lead->spin) return;
+    if (mult != 1 || !d->playing || !lead->playing || d->loop_on || d->spin || lead->spin || d->scr || lead->scr) return;
     double e = deck_beat_phase(lead) - deck_beat_phase(d);
     e -= floor(e + 0.5);                                  /* -0.5 .. 0.5 beats */
     d->phase_err = (float)e;
@@ -848,6 +1081,7 @@ static void gain_stage(Deck *d, float *buf, int n, int audible) {
 void engine_render(float *out, int frames) {
     Uint64 t0 = SDL_GetPerformanceCounter();
     g_cb_t0 = t0;
+    audio_clock(g_eng.offline ? g_vwall : t0, frames);
     float db[SUB * 2];
     /* the fader is smoothed (~12 ms) and its gains ramped per sample, so
      * D-pad steps and fast cuts glide instead of stepping */
@@ -863,6 +1097,7 @@ void engine_render(float *out, int frames) {
         memset(q, 0, sizeof(float) * 2 * n);
         sync_update(&g_eng.deck[0], &g_eng.deck[1]);
         sync_update(&g_eng.deck[1], &g_eng.deck[0]);
+        g_sub_t = g_aclk + (uint64_t)(off * g_tpf);         /* this sub-block on the audio clock (scratch) */
         double phs[2];                                  /* beat phases at the sub-block start */
         for (int k = 0; k < 2; k++) phs[k] = deck_has_grid(&g_eng.deck[k]) ? deck_beat_phase(&g_eng.deck[k]) : -1e9;
         for (int k = 0; k < 2; k++) {
@@ -1223,7 +1458,8 @@ int engine_open(int want_rate, int block, int offline) {
     g_eng.offline = offline;
     g_eng.jog_stats = getenv("OD2_DEBUG_JOG") != NULL;
     g_tick0 = SDL_GetPerformanceCounter(); g_tick_us = 1e6 / (double)SDL_GetPerformanceFrequency();
-    if (offline) { g_eng.rate = want_rate; g_eng.block = block; g_eng.float_out = 1; fx_setup(); master_kw_init(); return 0; }
+    g_aclk = 0; g_lead = 0;
+    if (offline) { g_eng.rate = want_rate; g_eng.block = block; g_eng.float_out = 1; g_tpf = SDL_GetPerformanceFrequency() / (double)want_rate; fx_setup(); master_kw_init(); return 0; }
 
     SDL_AudioSpec want, have;
     SDL_zero(want);
@@ -1239,6 +1475,7 @@ int engine_open(int want_rate, int block, int offline) {
         if (!g_eng.dev) { od2_log("audio: %s", SDL_GetError()); return -1; }
     }
     g_eng.rate = have.freq; g_eng.block = have.samples;
+    g_tpf = SDL_GetPerformanceFrequency() / (double)have.freq;
     g_eng.float_out = have.format == AUDIO_F32SYS;
     g_eng.out_channels = have.channels;
     fx_setup(); master_kw_init();
@@ -1273,7 +1510,7 @@ void deck_load(Deck *d, Track *t) {
     d->track = t;
     g_stemmix[d->id].t = NULL; g_stemmix[d->id].epoch |= 0xFFFFFF; /* stems mix cache: next sync wraps and clears (a new track may reuse the old one's address) */
     d->pos = 0; d->cue = 0; d->playing = 0; d->cue_preview = 0;
-    d->loop_on = 0; d->ws_active = 0; d->pll = 1; d->declick = 0; d->play_wait = 0; d->sync_off = 0;
+    d->loop_on = 0; d->ws_active = 0; d->pll = 1; d->declick = 0; d->play_wait = 0; d->sync_off = 0; d->scr = 0; d->scr_xf = 0;
     if (g_eng.ag_trim_mode != TRIM_STAYS) { d->trim_db = g; d->trim_cur = g; }
     for (int q = 0; q < NSTEMS; q++) {                 /* stems: all back on, unless they stay (Settings > Stems) */
         if (!g_set.stem_keep) { d->stem_vol[q] = 1.f; d->stem_mute[q] = 0; }
@@ -1418,6 +1655,9 @@ void deck_tempo_nudge(Deck *d, double delta) {
  * arrive (mapping_midi_in), or on the UI thread by tests; lock-free either way. */
 void deck_jog_turn(Deck *d, int counts) {
     atomic_fetch_add_explicit(&d->jog_counts, counts, memory_order_relaxed);
+    unsigned w = atomic_load_explicit(&d->jq_w, memory_order_relaxed);      /* with its arrival time: scratch */
+    d->jq[w & 255].t = jog_now(); d->jq[w & 255].c = counts;
+    atomic_store_explicit(&d->jq_w, w + 1, memory_order_release);
     if (g_eng.jog_stats) {
         uint64_t t = (SDL_GetPerformanceCounter() - g_tick0) | 1, z = 0;
         atomic_compare_exchange_strong_explicit(&d->jog_t0, &z, t, memory_order_relaxed, memory_order_relaxed);
@@ -1428,6 +1668,7 @@ void deck_jog_turn(Deck *d, int counts) {
 void deck_jog_touch(Deck *d, int on) {
     atomic_store_explicit(&d->jog_touch, on != 0, memory_order_relaxed);
 }
+int deck_jog_held(const Deck *d) { return d->scr == SCR_HAND && fabs(d->cur_speed) < SCR_QUIET; }
 int deck_jog_latency(double *mean_ms, double *max_ms) {
     unsigned n = atomic_exchange_explicit(&g_jl_n, 0, memory_order_relaxed);
     uint64_t s = atomic_exchange_explicit(&g_jl_sum_us, 0, memory_order_relaxed);

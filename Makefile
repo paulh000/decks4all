@@ -4,6 +4,7 @@
 #
 #   make host       quick desktop build for this machine (needs sdl2-config)
 #   make test       offline smoke test of the host build (screenshots, no audio device)
+#                   and the jog wheel tests (test/jog_test.sh: scratch, nudge, search)
 #   make drawcount  host build that logs draw calls and overdraw per frame (test/drawcount.h)
 #
 #   make aarch64    handheld binary   build/decks4all.aarch64        (aarch64-linux-gnu-gcc, SDL2 in cross/)
@@ -78,9 +79,16 @@ build/decks4all.drawcount: $(SRC) $(HDR) test/drawcount.h
 	$(CC) $(DC_FLAGS) -include test/drawcount.h -c src/ui.c -o build/dc_ui.o
 	$(CC) $(CFLAGS) -DOD2_DRAWCOUNT -o $@ $(filter-out src/ui.c,$(SRC)) build/dc_ui.o $$(sdl2-config --cflags --libs) $(HOST_FLAGS) -lm -lpthread
 
-test: build/decks4all.host
+test: build/decks4all.host build/test_tone.wav
 	OD2_TEST=1 OD2_MUSIC="$(MUSIC)" OD2_DATA=build/testdata OD2_WAIT_LIBRARY=1 OD2_SECONDS=8 \
 	  OD2_SCRIPT="0:browser=1,1:shot=build/browser.png" SDL_VIDEODRIVER=dummy ./build/decks4all.host
+	sh test/jog_test.sh ./build/decks4all.host
+
+# a sine for the jog tests (test/tone.c): any jump in what a deck plays shows up as a click
+build/test_tone.wav: test/tone.c
+	mkdir -p build
+	$(CC) -O2 -o build/tone test/tone.c -lm
+	build/tone $@ 30
 
 # ---- handheld (PortMaster) ---------------------------------------------------------
 # aarch64-linux-gnu-gcc when installed, else zig cc (glibc 2.29: runs on

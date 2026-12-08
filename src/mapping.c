@@ -365,7 +365,8 @@ void midi_bind_text(const MidiBind *m, char *b, size_t n) {
 
 /* ---- save / load ------------------------------------------------------------- */
 /* relative bindings carry words after the action: the style (OpenDeck's names),
- * scale=X and reverse. Older versions read four words and ignore the rest. */
+ * scale=X, reverse, and per_turn=N (the controller's counts per turn, for
+ * scratching; 2400 if not given). Older versions read four words and ignore the rest. */
 static const char *REL_NAME[NREL] = { "twos_complement", "offset64", "sign_bit" };
 static void rel_words(MidiBind *m, const char *p) {    /* unknown words are skipped */
     char w[32]; int k;
@@ -374,6 +375,7 @@ static void rel_words(MidiBind *m, const char *p) {    /* unknown words are skip
         for (int s = 0; s < NREL; s++) if (!strcmp(w, REL_NAME[s])) m->rel = (uint8_t)s;
         if (!strcmp(w, "reverse")) m->rev = 1;
         else if (!strncmp(w, "scale=", 6)) { float x = strtof(w + 6, NULL); if (x > 0 && x <= 100) m->scale = x; }
+        else if (!strncmp(w, "per_turn=", 9)) { long x = strtol(w + 9, NULL, 10); if (x >= 8 && x <= 65535) m->per_turn = (uint16_t)x; }
     }
 }
 
@@ -406,6 +408,7 @@ void mapping_save(void) {
             fprintf(f, " %s", REL_NAME[m->rel < NREL ? m->rel : REL_TWOS]);
             if (m->scale > 0 && m->scale != 1.f) fprintf(f, " scale=%g", m->scale);
             if (m->rev) fprintf(f, " reverse");
+            if (m->per_turn && m->per_turn != 2400) fprintf(f, " per_turn=%d", m->per_turn);
         }
         fputc('\n', f);
     }
@@ -522,6 +525,7 @@ static uint64_t bind_pack(const MidiBind *m) {
 }
 static void jog_publish(void) {                  /* UI thread, every frame: bindings may change anywhere */
     for (int i = 0; i < 4; i++) atomic_store_explicit(&g_jog_bind[i], bind_pack(&g_midi_map[JOG_ACT[i]]), memory_order_release);
+    for (int k = 0; k < 2; k++) atomic_store_explicit(&g_eng.deck[k].jog_per_turn, g_midi_map[JOG_ACT[k]].per_turn, memory_order_relaxed);
 }
 typedef struct { uint8_t st, d[2]; int need, have, sysex; float carry[2]; } MidiFast;
 static MidiFast g_fast_dev, g_fast_test;     /* the backend's thread / tests (UI thread) */
@@ -576,6 +580,7 @@ static void midi_message(int type, int ch, int num, int val) {
         memset(&g_midi_map[g_learn], 0, sizeof g_midi_map[g_learn]);
         if (keep.type && action_relative(g_learn)) {          /* learned again: keep its style and scale */
             g_midi_map[g_learn].rel = keep.rel; g_midi_map[g_learn].rev = keep.rev; g_midi_map[g_learn].scale = keep.scale;
+            g_midi_map[g_learn].per_turn = keep.per_turn;
         }
         g_midi_map[g_learn].type = (uint8_t)t; g_midi_map[g_learn].ch = (uint8_t)ch; g_midi_map[g_learn].num = (uint8_t)num;
         char b[48]; midi_bind_text(&g_midi_map[g_learn], b, sizeof b);
