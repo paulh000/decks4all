@@ -1845,6 +1845,7 @@ static const struct { int a1, a2; const char *pair, *n1, *n2; } HINT_GLOB[] = {
     { ACT_XF_CENTRE, 0, NULL, "centre", NULL },
     { ACT_ZOOM_IN, ACT_ZOOM_OUT, "zoom", "zoom +", "zoom -" },
     { ACT_QUANTIZE, 0, NULL, "quantize", NULL },
+    { ACT_A_JOG_TOUCH, ACT_B_JOG_TOUCH, "touch", "touch A", "touch B" },
 };
 
 static int btn_for(int layer, int act) {           /* first button with this action, -1 none */
@@ -2356,7 +2357,9 @@ static void draw_mapping(void) {
         } else {
             snprintf(b, sizeof b, "Move a control on %s", md ? md : "your MIDI device");
             text_c(F_SEMI, 20, SCREEN_W / 2, py + 64, LOOPC, b);
-            text_c(F_SEMI, 15, SCREEN_W / 2, py + 100, DIM, "a key / pad (note) or a fader / knob (CC)   \xC2\xB7   any pad button cancels");
+            text_c(F_SEMI, 15, SCREEN_W / 2, py + 100, DIM, action_relative(a)
+                   ? "turn the jog wheel (a relative CC)   \xC2\xB7   any pad button cancels"
+                   : "a key / pad (note) or a fader / knob (CC)   \xC2\xB7   any pad button cancels");
         }
     }
     draw_hints(hint_y);

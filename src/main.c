@@ -206,7 +206,8 @@ static void mapping_menu_press(int b) {
         if (act == 0) {
             if (!g_ui.map_confirm) { g_ui.map_confirm = 1; ui_toast("Press A again to restore the default mapping"); break; }
             mapping_defaults(); g_ui.map_confirm = 0; ui_toast("DEFAULT MAPPING RESTORED");
-        } else if (action_continuous(act)) ui_toast("For a MIDI fader / knob: press X, then move it");
+        } else if (action_relative(act)) ui_toast("For a MIDI jog wheel: press X, then turn it");
+        else if (action_continuous(act)) ui_toast("For a MIDI fader / knob: press X, then move it");
         else { g_ui.map_wait = 1; g_ui.map_wait_until = SDL_GetTicks() + 6000; }
         break;
     case B_X:

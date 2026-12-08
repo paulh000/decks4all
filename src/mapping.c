@@ -29,6 +29,7 @@ MidiBind g_midi_map[NACT];
 float    g_midi_fx[2];
 static char g_path[1100];
 
+/* cont: 0 a button, 1 a MIDI fader / knob (absolute), 2 a MIDI encoder (relative: a jog wheel) */
 static const struct { const char *key, *name; int deck, cont; } ACT[NACT] = {
     [ACT_NONE]         = { "NONE", "--", -1, 0 },
     [ACT_A_CUE]        = { "A_CUE", "Deck A  CUE", 0, 0 },
@@ -117,11 +118,23 @@ static const struct { const char *key, *name; int deck, cont; } ACT[NACT] = {
     [ACT_B_STEM_DRM_VOL] = { "B_STEM_DRM_VOL", "Deck B  stem DRUMS level (MIDI fader)", 1, 1 },
     [ACT_B_STEM_BAS_VOL] = { "B_STEM_BAS_VOL", "Deck B  stem BASS level (MIDI fader)", 1, 1 },
     [ACT_B_STEM_INS_VOL] = { "B_STEM_INS_VOL", "Deck B  stem OTHER level (MIDI fader)", 1, 1 },
+    [ACT_A_JOG_TOUCH]  = { "A_JOG_TOUCH", "Deck A  jog platter TOUCH", 0, 0 },
+    [ACT_B_JOG_TOUCH]  = { "B_JOG_TOUCH", "Deck B  jog platter TOUCH", 1, 0 },
+    [ACT_A_JOG]        = { "A_JOG", "Deck A  JOG wheel (MIDI encoder)", 0, 2 },
+    [ACT_B_JOG]        = { "B_JOG", "Deck B  JOG wheel (MIDI encoder)", 1, 2 },
 };
 
 const char *action_name(int a) { return a > 0 && a < NACT ? ACT[a].name : "--"; }
 int action_deck(int a) { return a > 0 && a < NACT ? ACT[a].deck : -1; }
 int action_continuous(int a) { return a > 0 && a < NACT ? ACT[a].cont : 0; }
+int action_relative(int a) { return action_continuous(a) == 2; }
+
+/* OD2_DEBUG_JOG=1: log each jog wheel message and touch as it is decoded (UI thread) */
+static int dbg_jog(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("OD2_DEBUG_JOG") != NULL;
+    return on;
+}
 
 /* the original fixed layout, plus the stems while START is held */
 static void start_layer_defaults(void) {
@@ -234,12 +247,20 @@ static void action_down(int a) {
         if (g_eng.mg_on) ui_toast("MASTER %+.0f dB  (auto %+.1f dB)", g_eng.master_db, g_eng.mg_auto);
         else ui_toast("MASTER %+.0f dB", g_eng.master_db);
         break;
+    case ACT_A_JOG_TOUCH: case ACT_B_JOG_TOUCH:
+        deck_jog_touch(a == ACT_A_JOG_TOUCH ? A : B, 1);
+        if (dbg_jog()) od2_log("jog: %c touch on", a == ACT_A_JOG_TOUCH ? 'A' : 'B');
+        break;
     }
 }
 
 static void action_up(int a) {
     if (a == ACT_A_CUE) deck_cue_up(&g_eng.deck[0]);
     else if (a == ACT_B_CUE) deck_cue_up(&g_eng.deck[1]);
+    else if (a == ACT_A_JOG_TOUCH || a == ACT_B_JOG_TOUCH) {
+        deck_jog_touch(&g_eng.deck[a == ACT_B_JOG_TOUCH], 0);
+        if (dbg_jog()) od2_log("jog: %c touch off", a == ACT_A_JOG_TOUCH ? 'A' : 'B');
+    }
 }
 
 /* faders and knobs: v 0..127 */
@@ -343,6 +364,19 @@ void midi_bind_text(const MidiBind *m, char *b, size_t n) {
 }
 
 /* ---- save / load ------------------------------------------------------------- */
+/* relative bindings carry words after the action: the style (OpenDeck's names),
+ * scale=X and reverse. Older versions read four words and ignore the rest. */
+static const char *REL_NAME[NREL] = { "twos_complement", "offset64", "sign_bit" };
+static void rel_words(MidiBind *m, const char *p) {    /* unknown words are skipped */
+    char w[32]; int k;
+    while (sscanf(p, "%31s%n", w, &k) == 1) {
+        p += k;
+        for (int s = 0; s < NREL; s++) if (!strcmp(w, REL_NAME[s])) m->rel = (uint8_t)s;
+        if (!strcmp(w, "reverse")) m->rev = 1;
+        else if (!strncmp(w, "scale=", 6)) { float x = strtof(w + 6, NULL); if (x > 0 && x <= 100) m->scale = x; }
+    }
+}
+
 static int act_by_key(const char *k) {
     for (int a = 1; a < NACT; a++) if (!strcmp(ACT[a].key, k)) return a;
     return 0;
@@ -366,7 +400,14 @@ void mapping_save(void) {
     fprintf(f, "start_layer_saved 1\n");
     for (int a = 1; a < NACT; a++) {
         MidiBind *m = &g_midi_map[a];
-        if (m->type) fprintf(f, "midi %s %d %d %s\n", m->type == 1 ? "note" : "cc", m->ch + 1, m->num, ACT[a].key);
+        if (!m->type) continue;
+        fprintf(f, "midi %s %d %d %s", m->type == 1 ? "note" : "cc", m->ch + 1, m->num, ACT[a].key);
+        if (action_relative(a)) {
+            fprintf(f, " %s", REL_NAME[m->rel < NREL ? m->rel : REL_TWOS]);
+            if (m->scale > 0 && m->scale != 1.f) fprintf(f, " scale=%g", m->scale);
+            if (m->rev) fprintf(f, " reverse");
+        }
+        fputc('\n', f);
     }
     if (fclose(f) == 0) plat_replace_file(tmp, g_path); else remove(tmp);
     od2_log("mapping: saved");
@@ -380,16 +421,20 @@ void mapping_load(const char *data_dir) {
     memset(g_pad_map, 0, sizeof g_pad_map);
     char line[256]; int start_saved = 0;
     while (fgets(line, sizeof line, f)) {
-        char w1[16], w2[16], w3[16], w4[32]; int ch, num;
+        char w1[16], w2[16], w3[16], w4[32]; int ch, num, used = 0;
         if (!strncmp(line, "start_layer_saved", 17)) { start_saved = 1; continue; }
         if (sscanf(line, "pad %15s %15s %31s", w2, w3, w4) == 3) {
             int b = btn_by_name(w3), a = act_by_key(w4), l = !strcmp(w2, "select") ? LAYER_SELECT : !strcmp(w2, "start") ? LAYER_START : LAYER_PLAIN;
             if (b >= 0 && b != B_SELECT && a && !action_continuous(a) && !(l != LAYER_PLAIN && b == B_START)) g_pad_map[l][b] = a;
-        } else if (sscanf(line, "midi %15s %d %d %31s", w1, &ch, &num, w4) == 4) {
+        } else if (sscanf(line, "midi %15s %d %d %31s%n", w1, &ch, &num, w4, &used) == 4) {
             int a = act_by_key(w4);
+            if (a && action_relative(a) && strcmp(w1, "cc")) continue;      /* a jog wheel is a CC */
             if (a && ch >= 1 && ch <= 16 && num >= 0 && num <= 127) {
-                g_midi_map[a].type = !strcmp(w1, "note") ? 1 : 2;
-                g_midi_map[a].ch = (uint8_t)(ch - 1); g_midi_map[a].num = (uint8_t)num;
+                MidiBind *m = &g_midi_map[a];
+                memset(m, 0, sizeof *m);
+                m->type = !strcmp(w1, "note") ? 1 : 2;
+                m->ch = (uint8_t)(ch - 1); m->num = (uint8_t)num;
+                if (action_relative(a)) rel_words(m, line + used);
             }
         }
     }
@@ -432,12 +477,43 @@ static void midi_open(void) {
     }
 }
 
+/* a relative CC as steps, decoded exactly as OpenDeck does (crates/app/src/surface/map.rs) */
+static int rel_steps(int style, int v) {
+    switch (style) {
+    case REL_OFFSET64: return v - 64;                            /* 64 = rest */
+    case REL_SIGN_BIT: return (v & 0x40) ? -(v & 0x3F) : v;      /* bit 6 = down: 65 = -1 */
+    default:           return v < 64 ? v : v - 128;              /* two's complement: 127 = -1 */
+    }
+}
+
+/* a jog wheel moved: reverse and scale the steps like OpenDeck (a scale below 1
+ * adds fractions up and sends whole counts; turning back drops the fraction) */
+static void jog_turn(int a, MidiBind *m, int v) {
+    int s = rel_steps(m->rel, v);
+    if (m->rev) s = -s;
+    if (!s) return;
+    float k = m->scale > 0 ? m->scale : 1.f;
+    if (m->carry != 0 && (m->carry > 0) != (s > 0)) m->carry = 0;
+    m->carry += s * k;
+    int whole = (int)m->carry;                                   /* toward zero */
+    m->carry -= whole;
+    if (whole) deck_jog_turn(&g_eng.deck[ACT[a].deck], whole);
+    if (dbg_jog()) od2_log("jog: %c value %3d (%s%s) -> %+d step(s), %+d count(s), carry %+.2f",
+                           'A' + ACT[a].deck, v, REL_NAME[m->rel < NREL ? m->rel : REL_TWOS], m->rev ? " reverse" : "", s, whole, m->carry);
+}
+
 static void midi_message(int type, int ch, int num, int val) {
     /* type 1 note on, 0 note off, 2 CC */
     if (g_learn > 0 && (type == 1 || type == 2)) {
+        if (action_relative(g_learn) && type != 2) return;     /* a jog wheel is a CC: keep waiting */
         int t = type == 1 ? 1 : 2;
+        MidiBind keep = g_midi_map[g_learn];
         for (int a = 1; a < NACT; a++)
             if (g_midi_map[a].type == t && g_midi_map[a].ch == ch && g_midi_map[a].num == num) memset(&g_midi_map[a], 0, sizeof g_midi_map[a]);
+        memset(&g_midi_map[g_learn], 0, sizeof g_midi_map[g_learn]);
+        if (keep.type && action_relative(g_learn)) {          /* learned again: keep its style and scale */
+            g_midi_map[g_learn].rel = keep.rel; g_midi_map[g_learn].rev = keep.rev; g_midi_map[g_learn].scale = keep.scale;
+        }
         g_midi_map[g_learn].type = (uint8_t)t; g_midi_map[g_learn].ch = (uint8_t)ch; g_midi_map[g_learn].num = (uint8_t)num;
         char b[48]; midi_bind_text(&g_midi_map[g_learn], b, sizeof b);
         ui_toast("%s -> %s", b, action_name(g_learn));
@@ -448,7 +524,8 @@ static void midi_message(int type, int ch, int num, int val) {
     for (int a = 1; a < NACT; a++) {
         MidiBind *m = &g_midi_map[a];
         if (m->type != t || m->ch != ch || m->num != num) continue;
-        if (action_continuous(a)) action_value(a, type == 0 ? 0 : val);
+        if (action_relative(a)) { if (type == 2) jog_turn(a, m, val); }
+        else if (action_continuous(a)) action_value(a, type == 0 ? 0 : val);
         else if (t == 1) { if (type == 1) action_down(a); else action_up(a); }
         else {                                        /* CC as a button: crossing 64 */
             int was = g_ccbtn[ch][num] >= 64, now = val >= 64;

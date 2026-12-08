@@ -233,6 +233,8 @@ typedef struct Deck {
     int     keylock;
 
     float   jog;                  /* stick, -1..1 */
+    _Atomic int jog_counts;       /* MIDI jog wheel: counts added by the UI, taken by the audio thread */
+    _Atomic int jog_touch;        /* MIDI jog wheel: the platter is touched (JOG TOUCH held) */
     _Atomic int spin_req;         /* UI: bump to start a backspin (playing decks only) */
     int     spin_seen, spin;      /* audio thread: last request handled, spin running */
     float   spin_t, spin_v0;      /* seconds into the spin, speed it started from */
@@ -384,6 +386,8 @@ void    deck_loop_toggle(Deck *d);
 void    deck_loop_scale(Deck *d, float factor);
 void    deck_keylock_toggle(Deck *d);
 void    deck_tempo_nudge(Deck *d, double delta);    /* user tempo change */
+void    deck_jog_turn(Deck *d, int counts);         /* MIDI jog wheel turned (2400 counts = one turn) */
+void    deck_jog_touch(Deck *d, int on);            /* MIDI jog wheel: platter touched / let go */
 void    deck_tempo_reset(Deck *d);
 void    deck_beat_jump(Deck *d, int beats);
 void    deck_seek_seconds(Deck *d, double s);
@@ -510,9 +514,18 @@ enum {
     ACT_B_STEM_VOC, ACT_B_STEM_DRM, ACT_B_STEM_BAS, ACT_B_STEM_INS, ACT_B_STEMS_ALL,
     ACT_A_STEM_VOC_VOL, ACT_A_STEM_DRM_VOL, ACT_A_STEM_BAS_VOL, ACT_A_STEM_INS_VOL,
     ACT_B_STEM_VOC_VOL, ACT_B_STEM_DRM_VOL, ACT_B_STEM_BAS_VOL, ACT_B_STEM_INS_VOL,
+    /* jog wheels: the platter touch (buttons), then the wheels (relative MIDI encoders) */
+    ACT_A_JOG_TOUCH, ACT_B_JOG_TOUCH,
+    ACT_A_JOG, ACT_B_JOG,
     NACT
 };
-typedef struct { uint8_t type, ch, num; } MidiBind;      /* type 0 none, 1 note, 2 CC */
+/* relative CC styles (jog wheels), decoded exactly as OpenDeck does */
+enum { REL_TWOS, REL_OFFSET64, REL_SIGN_BIT, NREL };    /* 1..63 up, 127..65 down / 64 = rest / bit 6 = down */
+typedef struct {
+    uint8_t type, ch, num;        /* type 0 none, 1 note, 2 CC */
+    uint8_t rel, rev;             /* relative actions: REL_* style, direction reversed */
+    float   scale, carry;         /* relative actions: counts per step (0 = 1), fraction not sent yet */
+} MidiBind;
 /* three pad layers: plain, SELECT held, START held */
 enum { LAYER_PLAIN, LAYER_SELECT, LAYER_START, NLAYERS };
 extern const char *LAYER_PREFIX[NLAYERS];                 /* "", "SELECT + ", "START + " */
@@ -522,7 +535,8 @@ extern MidiBind g_midi_map[NACT];
 extern float    g_midi_fx[2];                             /* MIDI FX knobs, -1..1 */
 const char *action_name(int act);
 int         action_deck(int act);                         /* 0 A, 1 B, -1 neither */
-int         action_continuous(int act);
+int         action_continuous(int act);                   /* 1 MIDI fader / knob, 2 relative (jog) */
+int         action_relative(int act);                     /* a relative MIDI encoder (jog wheel) */
 void        mapping_defaults(void);
 void        mapping_load(const char *data_dir);
 void        mapping_save(void);

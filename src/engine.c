@@ -473,6 +473,10 @@ static double ws_step(Deck *d, double speed) {
 
 static void deck_render(Deck *d, float *o, int n) {
     memset(o, 0, sizeof(float) * 2 * n);
+    /* MIDI jog wheel: the counts since the last block, taken before anything can
+     * return, so turns made with no track loaded never pile up */
+    int jog_counts = atomic_exchange_explicit(&d->jog_counts, 0, memory_order_relaxed);
+    (void)jog_counts;
     Track *t = d->track;
     if (!t || atomic_load_explicit(&t->frames_ready, memory_order_acquire) == 0) return;
     int64_t total = total_frames(t);
@@ -1356,6 +1360,15 @@ void deck_tempo_nudge(Deck *d, double delta) {
     double t = d->tempo + delta;
     if (t > d->range) t = d->range; if (t < -d->range) t = -d->range;
     d->tempo = t;
+}
+
+/* MIDI jog wheel (UI side): the counts wait in an atomic until deck_render()
+ * takes them at its next block, so neither side ever waits for the other */
+void deck_jog_turn(Deck *d, int counts) {
+    atomic_fetch_add_explicit(&d->jog_counts, counts, memory_order_relaxed);
+}
+void deck_jog_touch(Deck *d, int on) {
+    atomic_store_explicit(&d->jog_touch, on != 0, memory_order_relaxed);
 }
 
 void deck_tempo_reset(Deck *d) {
