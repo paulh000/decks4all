@@ -633,7 +633,8 @@ int mapping_midi_poll(void) {
     if (dbg_jog() && now - lat_t >= 1.0) {
         double mean, mx; int nm = deck_jog_latency(&mean, &mx);
         lat_t = now;
-        if (nm) od2_log("jog: MIDI -> audio thread: %.1f ms mean, %.1f ms max (%d messages, audio block %d)", mean, mx, nm, g_eng.block);
+        if (nm) od2_log("jog: MIDI -> audio thread: %.1f ms mean, %.1f ms max (%d messages, audio block %d); a scratch follows %.1f ms behind",
+                        mean, mx, nm, g_eng.block, deck_jog_delay_ms());
     }
     if (g_mfd < 0) {
         if (now - g_mscan > 2.0) { g_mscan = now; midi_open(); }

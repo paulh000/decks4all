@@ -409,6 +409,7 @@ void    deck_jog_turn(Deck *d, int counts);         /* MIDI jog wheel turned (24
 void    deck_jog_touch(Deck *d, int on);            /* MIDI jog wheel: platter touched / let go; any thread */
 int     deck_jog_latency(double *mean_ms, double *max_ms);  /* OD2_DEBUG_JOG: since the last call; messages */
 int     deck_jog_held(const Deck *d);               /* the platter held still: silent on purpose (tests) */
+double  deck_jog_delay_ms(void);                    /* how far behind the wheel a scratch plays (OD2_DEBUG_JOG) */
 void    engine_test_wall(double s);                 /* tests: the wall clock of the next render (offline) */
 void    engine_test_stamp(double s);                /* tests: the arrival time of the MIDI injected next */
 void    deck_tempo_reset(Deck *d);

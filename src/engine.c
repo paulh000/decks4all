@@ -1670,6 +1670,7 @@ void deck_jog_touch(Deck *d, int on) {
     atomic_store_explicit(&d->jog_touch, on != 0, memory_order_relaxed);
 }
 int deck_jog_held(const Deck *d) { return d->scr == SCR_HAND && fabs(d->cur_speed) < SCR_QUIET; }
+double deck_jog_delay_ms(void) { return g_tpf > 0 ? g_delay / g_tpf / g_eng.rate * 1000 : 0; }
 int deck_jog_latency(double *mean_ms, double *max_ms) {
     unsigned n = atomic_exchange_explicit(&g_jl_n, 0, memory_order_relaxed);
     uint64_t s = atomic_exchange_explicit(&g_jl_sum_us, 0, memory_order_relaxed);
