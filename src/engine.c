@@ -517,7 +517,7 @@ static void jog_stat_take(Deck *d) {
     if (mx > atomic_load_explicit(&g_jl_max_us, memory_order_relaxed)) atomic_store_explicit(&g_jl_max_us, (unsigned)mx, memory_order_relaxed);
 }
 
-/* ---- scratch: the platter under the hand (VINYL) ---------------------------------
+/* ---- scratch: the platter under the hand (VINYL), and search while paused -------
  * While JOG TOUCH is held the record follows the hand. Every jog message comes
  * with its arrival time (deck_jog_turn, on the MIDI thread), so the audio thread
  * knows the hand's path -- counts so far against time -- and plays it back a
@@ -537,7 +537,8 @@ static void jog_stat_take(Deck *d) {
  * silence, not a held value. Touching a playing deck brakes it to a stop under
  * the hand; letting go ramps back to playing speed in SCR_RELEASE (as CDJs and
  * OpenDeck do), a paused deck stays where the hand left it (SCR_SEARCH: it comes
- * to rest, then fades out). */
+ * to rest, then fades out). A paused deck turned without touch is searched the
+ * same way (as in OpenDeck): you hear where you are, and PLAY goes on from there. */
 #define SCR_TURN_S   1.8          /* seconds of music per turn: 60 / 33 1/3 */
 #define SCR_TAU      0.010        /* seconds: how closely the record follows the hand */
 #define SCR_LPF      0.006        /* seconds: smoothing of the hand's path (count steps) */
@@ -592,7 +593,7 @@ static void scr_update(Deck *d, int touch, int jc, int n, double total) {
     const double w = 1.0 / (SCR_TAU * g_eng.rate);
     int start = 0;
     switch (d->scr) {
-    case SCR_OFF:       start = touch; break;                         /* the hand lands */
+    case SCR_OFF:       start = touch || (!d->playing && jc); break;    /* the hand lands, or a paused deck turns */
     case SCR_RELEASING: start = touch; break;                         /* caught again */
     case SCR_SEARCH:    if (touch) d->scr = SCR_HAND; else if (d->playing) d->scr = SCR_OFF; break;   /* PLAY: on from here */
     case SCR_HAND:
@@ -735,8 +736,8 @@ static void deck_render(Deck *d, float *o, int n) {
     Track *t = d->track;
     int have = t && atomic_load_explicit(&t->frames_ready, memory_order_acquire) != 0;
     int64_t total = have ? total_frames(t) : 0;
-    /* the platter touched: scratch; else a nudge */
-    if (have && (touch || d->scr)) scr_update(d, touch, jc, n, (double)total);
+    /* the platter touched, or a paused deck turned: scratch / search; else a nudge */
+    if (have && (touch || d->scr || (!d->playing && jc))) scr_update(d, touch, jc, n, (double)total);
     else { d->scr = SCR_OFF; jog_smooth(d, jc, n); }
     if (!have) return;
     int done = atomic_load_explicit(&t->decode_state, memory_order_acquire) == 1;

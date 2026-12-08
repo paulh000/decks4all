@@ -16,7 +16,8 @@
 # music), then back (lands where it started), then two baby scratches without a
 # pause (lands again), let go (plays on). Every style, wheel speeds from half to 8x
 # the record's own speed (one turn per 1.8 s), key lock on and off, scale, reverse,
-# per_turn, a 128-frame block. Nudge: a quarter turn moves the music 25 ms.
+# per_turn, a 128-frame block. Nudge: a quarter turn moves the music 25 ms. Search:
+# a paused deck turned without touch moves and stays, and PLAY goes on from there.
 BIN=${1:-build/decks4all.host}
 TONE=$PWD/build/test_tone.wav
 OUT=build/jogtest
@@ -105,6 +106,17 @@ nudge() {
 }
 run "nudge 1/4 turn = +25 ms" "midi cc 1 16 A_JOG twos_complement" "$(nudge 25)" 4
 run "nudge 600 counts, per_turn=1200 = +50 ms" "midi cc 1 16 A_JOG twos_complement per_turn=1200" "$(nudge 50)" 4
+
+# search while paused: turn 1/8 forward without touch -> the paused deck moves 225 ms and stays
+search="0:autogain=0,0:mautogain=0,0.5:A.mark"
+i=0; while [ $i -lt 20 ]; do search="$search,$(awk -v i=$i 'BEGIN{printf "%.4f:midi=B0_10_0F", 1.0 + i * 0.0116}')"; i=$((i + 1)); done
+run "search while paused: 1/8 turn = +225 ms" "midi cc 1 16 A_JOG twos_complement" "$search,2:A.moved=225/0.01,3:A.moved=225/0.01,3:clicks=$CLICK" 3.5
+
+# ... and PLAY goes on from there: PLAY on a block start, the check 85 blocks later
+search2="${search%%,2:A.moved*}"
+play=$(awk 'BEGIN { T = 512 / 44100; kp = 216; kc = 301
+    printf "%.6f:A.play,%.6f:A.moved=%.3f/0.5", (kp - 0.5) * T, (kc - 0.5) * T, 225 + (kc - kp) * T * 1000 }')
+run "search, then PLAY goes on from there" "midi cc 1 16 A_JOG twos_complement" "$search2,$play" 3.6
 
 echo "jog wheel tests: $pass passed, $fail failed"
 [ $fail -eq 0 ]
