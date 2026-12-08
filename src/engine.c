@@ -451,9 +451,11 @@ static double ws_step(Deck *d, double speed) {
             w->tail[2 * k]     = gr[2 * (WS_HS + k)] * wb;
             w->tail[2 * k + 1] = gr[2 * (WS_HS + k) + 1] * wb;
         }
-    }
-    if (!w->primed) {                          /* first grain: no overlap partner */
-        for (int k = 0; k < WS_HS; k++) { w->out[2 * k] /= g_win[k] > 0.05f ? g_win[k] : 1; w->out[2 * k + 1] /= g_win[k] > 0.05f ? g_win[k] : 1; }
+        /* first grain: no overlap partner, so it plays unwindowed, at full level from its
+         * first frame (dividing the window back out skipped the first ~7 %, where the window
+         * is under 0.05: they stayed near silent, then the level jumped -- a click) */
+        if (!pr)
+            for (int k = 0; k < 2 * WS_HS; k++) w->out[k] = gr[k];
     }
     w->prev_start = start;
     w->primed = 1;
