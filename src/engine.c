@@ -471,12 +471,33 @@ static double ws_step(Deck *d, double speed) {
 
 /* ---- one deck, one sub-block ------------------------------------------- */
 
+/* MIDI jog nudge (CDJ style): while playing, the speed the platter turns at bends
+ * the playback speed. That speed is smoothed by two stages of JOG_TAU (MIDI
+ * arrives in bursts, once per frame); each stage keeps the total, so a turn always
+ * moves the music by the same amount however fast it was made: JOG_NUDGE seconds
+ * per turn of JOG_PER_TURN counts. Paused, the platter starts again from rest. */
+#define JOG_TAU      0.03f        /* seconds, each smoothing stage */
+#define JOG_PER_TURN 2400.0       /* counts per turn at scale 1 (ADK-1000: 600 pulses x 4) */
+#define JOG_NUDGE    0.10         /* seconds the music moves for one turn */
+#define JOG_BEND_MAX 0.50         /* the nudge never changes the speed by more than this */
+static void jog_smooth(Deck *d, int counts, int n) {
+    if (!d->playing) { d->jog_v1 = d->jog_v2 = 0; return; }
+    float a = (float)n / g_eng.rate / JOG_TAU;
+    d->jog_v1 += (float)counts / JOG_TAU - d->jog_v1 * a;
+    d->jog_v2 += (d->jog_v1 - d->jog_v2) * a;
+    if (fabsf(d->jog_v1) + fabsf(d->jog_v2) < 1e-3f) d->jog_v1 = d->jog_v2 = 0;   /* at rest: exact, no denormals */
+}
+static double jog_bend(const Deck *d) {              /* exactly 1 when the jog is at rest */
+    double b = JOG_NUDGE * d->jog_v2 / JOG_PER_TURN;
+    if (b > JOG_BEND_MAX) b = JOG_BEND_MAX; if (b < -JOG_BEND_MAX) b = -JOG_BEND_MAX;
+    return 1 + b;
+}
+
 static void deck_render(Deck *d, float *o, int n) {
     memset(o, 0, sizeof(float) * 2 * n);
     /* MIDI jog wheel: the counts since the last block, taken before anything can
      * return, so turns made with no track loaded never pile up */
-    int jog_counts = atomic_exchange_explicit(&d->jog_counts, 0, memory_order_relaxed);
-    (void)jog_counts;
+    jog_smooth(d, atomic_exchange_explicit(&d->jog_counts, 0, memory_order_relaxed), n);
     Track *t = d->track;
     if (!t || atomic_load_explicit(&t->frames_ready, memory_order_acquire) == 0) return;
     int64_t total = total_frames(t);
@@ -533,7 +554,7 @@ static void deck_render(Deck *d, float *o, int n) {
         gain = 1.f / (1.f + (float)fabs(speed) / 3.f);
     } else {
         double bend = aj > 0.06f ? 1 + copysign(pow((aj - 0.06) / 0.94, 1.6), j) * 0.10 : 1;
-        speed = (1 + d->tempo) * bend * d->pll;
+        speed = (1 + d->tempo) * bend * jog_bend(d) * d->pll;
     }
     d->cur_speed = speed;
 

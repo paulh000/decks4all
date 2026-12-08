@@ -235,6 +235,7 @@ typedef struct Deck {
     float   jog;                  /* stick, -1..1 */
     _Atomic int jog_counts;       /* MIDI jog wheel: counts added by the UI, taken by the audio thread */
     _Atomic int jog_touch;        /* MIDI jog wheel: the platter is touched (JOG TOUCH held) */
+    float   jog_v1, jog_v2;       /* audio thread: platter speed in counts/s, two smoothing stages */
     _Atomic int spin_req;         /* UI: bump to start a backspin (playing decks only) */
     int     spin_seen, spin;      /* audio thread: last request handled, spin running */
     float   spin_t, spin_v0;      /* seconds into the spin, speed it started from */
