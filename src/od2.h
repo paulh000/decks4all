@@ -233,9 +233,11 @@ typedef struct Deck {
     int     keylock;
 
     float   jog;                  /* stick, -1..1 */
-    _Atomic int jog_counts;       /* MIDI jog wheel: counts added by the UI, taken by the audio thread */
+    _Atomic int jog_counts;       /* MIDI jog wheel: counts added by the MIDI thread, taken by the audio thread */
     _Atomic int jog_touch;        /* MIDI jog wheel: the platter is touched (JOG TOUCH held) */
     float   jog_v1, jog_v2;       /* audio thread: platter speed in counts/s, two smoothing stages */
+    _Atomic uint64_t jog_t0, jog_tsum;  /* OD2_DEBUG_JOG: arrival time of the oldest counts not taken yet, */
+    _Atomic int jog_tn;                 /* and of all of them (sum, count), for the latency log */
     _Atomic int spin_req;         /* UI: bump to start a backspin (playing decks only) */
     int     spin_seen, spin;      /* audio thread: last request handled, spin running */
     float   spin_t, spin_v0;      /* seconds into the spin, speed it started from */
@@ -308,6 +310,7 @@ typedef struct Engine {
     float   master_vu;
     _Atomic int underruns;
     double  cb_load;              /* callback time / block time */
+    int     jog_stats;            /* OD2_DEBUG_JOG: measure MIDI jog -> audio latency */
     /* offline rendering */
     int     offline;
     /* settings */
@@ -387,8 +390,9 @@ void    deck_loop_toggle(Deck *d);
 void    deck_loop_scale(Deck *d, float factor);
 void    deck_keylock_toggle(Deck *d);
 void    deck_tempo_nudge(Deck *d, double delta);    /* user tempo change */
-void    deck_jog_turn(Deck *d, int counts);         /* MIDI jog wheel turned (2400 counts = one turn) */
-void    deck_jog_touch(Deck *d, int on);            /* MIDI jog wheel: platter touched / let go */
+void    deck_jog_turn(Deck *d, int counts);         /* MIDI jog wheel turned (2400 counts = one turn); any thread */
+void    deck_jog_touch(Deck *d, int on);            /* MIDI jog wheel: platter touched / let go; any thread */
+int     deck_jog_latency(double *mean_ms, double *max_ms);  /* OD2_DEBUG_JOG: since the last call; messages */
 void    deck_tempo_reset(Deck *d);
 void    deck_beat_jump(Deck *d, int beats);
 void    deck_seek_seconds(Deck *d, double s);
@@ -553,6 +557,7 @@ void        mapping_midi_learn(int act);                  /* -1 stops */
 int         mapping_midi_learning(void);
 void        midi_bind_text(const MidiBind *m, char *b, size_t n);
 void        mapping_midi_inject(const uint8_t *b, int n);     /* tests */
+void        mapping_midi_in(const uint8_t *b, int n);         /* MIDI backend thread (plat.c): jog fast path */
 
 /* ---- UI (ui.c) --------------------------------------------------------- */
 typedef struct {

@@ -486,20 +486,83 @@ static int rel_steps(int style, int v) {
     }
 }
 
-/* a jog wheel moved: reverse and scale the steps like OpenDeck (a scale below 1
- * adds fractions up and sends whole counts; turning back drops the fraction) */
-static void jog_turn(int a, MidiBind *m, int v) {
+/* a jog wheel message as counts: reverse and scale the steps like OpenDeck (a scale
+ * below 1 adds fractions up in *carry and gives whole counts; turning back drops
+ * the fraction). Pure: the fast path and the UI thread's log each keep a carry. */
+static int jog_counts(const MidiBind *m, float *carry, int v, int *steps) {
     int s = rel_steps(m->rel, v);
     if (m->rev) s = -s;
-    if (!s) return;
+    *steps = s;
+    if (!s) return 0;
     float k = m->scale > 0 ? m->scale : 1.f;
-    if (m->carry != 0 && (m->carry > 0) != (s > 0)) m->carry = 0;
-    m->carry += s * k;
-    int whole = (int)m->carry;                                   /* toward zero */
-    m->carry -= whole;
-    if (whole) deck_jog_turn(&g_eng.deck[ACT[a].deck], whole);
-    if (dbg_jog()) od2_log("jog: %c value %3d (%s%s) -> %+d step(s), %+d count(s), carry %+.2f",
-                           'A' + ACT[a].deck, v, REL_NAME[m->rel < NREL ? m->rel : REL_TWOS], m->rev ? " reverse" : "", s, whole, m->carry);
+    if (*carry != 0 && (*carry > 0) != (s > 0)) *carry = 0;
+    *carry += s * k;
+    int whole = (int)*carry;                                     /* toward zero */
+    *carry -= whole;
+    return whole;
+}
+
+/* ---- jog wheels: the fast path ---------------------------------------------------
+ * Jog movement and platter touch must reach the audio thread at once, not at the
+ * next frame (16 ms, or 60 ms when the UI idles). The MIDI backend's own thread
+ * (plat.c) hands every byte it receives to mapping_midi_in() before queueing it for
+ * the UI thread. The UI thread publishes the four jog bindings as atomics; the
+ * backend thread decodes jog messages with them and adds the counts to the deck's
+ * atomic counter (deck_jog_turn), which the audio thread empties at the start of
+ * its next block: one audio block behind the wheel, as in OpenDeck. The UI thread
+ * still parses the same bytes (MIDI learn, the debug log) but leaves jog wheels and
+ * MIDI touch alone. Nothing here waits: atomics only. */
+static const int JOG_ACT[4] = { ACT_A_JOG, ACT_B_JOG, ACT_A_JOG_TOUCH, ACT_B_JOG_TOUCH };
+static _Atomic uint64_t g_jog_bind[4];       /* packed MidiBind of JOG_ACT[i], 0 = not mapped */
+static uint64_t bind_pack(const MidiBind *m) {
+    if (!m->type) return 0;
+    uint32_t sc; float k = m->scale > 0 ? m->scale : 1.f; memcpy(&sc, &k, 4);
+    return (uint64_t)m->type | (uint64_t)(m->ch & 15) << 2 | (uint64_t)(m->num & 127) << 6
+         | (uint64_t)(m->rel & 3) << 13 | (uint64_t)(m->rev & 1) << 15 | (uint64_t)sc << 32;
+}
+static void jog_publish(void) {                  /* UI thread, every frame: bindings may change anywhere */
+    for (int i = 0; i < 4; i++) atomic_store_explicit(&g_jog_bind[i], bind_pack(&g_midi_map[JOG_ACT[i]]), memory_order_release);
+}
+typedef struct { uint8_t st, d[2]; int need, have, sysex; float carry[2]; } MidiFast;
+static MidiFast g_fast_dev, g_fast_test;     /* the backend's thread / tests (UI thread) */
+static void fast_message(MidiFast *f, int type, int ch, int num, int val) {
+    for (int i = 0; i < 4; i++) {
+        uint64_t w = atomic_load_explicit(&g_jog_bind[i], memory_order_acquire);
+        if (!w || (int)(w & 3) != (type == 2 ? 2 : 1) || (int)(w >> 2 & 15) != ch || (int)(w >> 6 & 127) != num) continue;
+        Deck *d = &g_eng.deck[i & 1];
+        if (i >= 2) { deck_jog_touch(d, type == 2 ? val >= 64 : type == 1); continue; }
+        if (type != 2) continue;
+        MidiBind m = { 0 }; uint32_t sc = (uint32_t)(w >> 32); int steps;
+        m.rel = (uint8_t)(w >> 13 & 3); m.rev = (uint8_t)(w >> 15 & 1); memcpy(&m.scale, &sc, 4);
+        int c = jog_counts(&m, &f->carry[i], val, &steps);
+        if (c) deck_jog_turn(d, c);
+    }
+}
+static void fast_bytes(MidiFast *f, const uint8_t *buf, int r) {    /* the same framing as midi_bytes() */
+    for (int i = 0; i < r; i++) {
+        uint8_t b = buf[i];
+        if (b >= 0xF8) continue;
+        if (b >= 0xF0) { f->st = 0; f->sysex = b == 0xF0; continue; }
+        if (f->sysex) continue;
+        if (b & 0x80) { f->st = b; f->have = 0; f->need = (b & 0xE0) == 0xC0 ? 1 : 2; continue; }
+        if (!f->st) continue;
+        f->d[f->have++] = b;
+        if (f->have < f->need) continue;
+        f->have = 0;
+        int hi = f->st & 0xF0, ch = f->st & 0x0F;
+        if (hi == 0x90) fast_message(f, f->d[1] ? 1 : 0, ch, f->d[0], f->d[1]);
+        else if (hi == 0x80) fast_message(f, 0, ch, f->d[0], 0);
+        else if (hi == 0xB0) fast_message(f, 2, ch, f->d[0], f->d[1]);
+    }
+}
+void mapping_midi_in(const uint8_t *b, int n) { fast_bytes(&g_fast_dev, b, n); }
+
+/* UI thread, OD2_DEBUG_JOG: the same decoding as the fast path, for the log only */
+static void jog_log(int a, MidiBind *m, int v) {
+    if (!dbg_jog()) return;
+    int s, whole = jog_counts(m, &m->carry, v, &s);
+    if (s) od2_log("jog: %c value %3d (%s%s) -> %+d step(s), %+d count(s), carry %+.2f",
+                   'A' + ACT[a].deck, v, REL_NAME[m->rel < NREL ? m->rel : REL_TWOS], m->rev ? " reverse" : "", s, whole, m->carry);
 }
 
 static void midi_message(int type, int ch, int num, int val) {
@@ -524,7 +587,10 @@ static void midi_message(int type, int ch, int num, int val) {
     for (int a = 1; a < NACT; a++) {
         MidiBind *m = &g_midi_map[a];
         if (m->type != t || m->ch != ch || m->num != num) continue;
-        if (action_relative(a)) { if (type == 2) jog_turn(a, m, val); }
+        if (action_relative(a)) { if (type == 2) jog_log(a, m, val); }      /* applied by the fast path */
+        else if (a == ACT_A_JOG_TOUCH || a == ACT_B_JOG_TOUCH) {          /* likewise */
+            if (dbg_jog()) od2_log("jog: %c touch %s", a == ACT_A_JOG_TOUCH ? 'A' : 'B', (t == 2 ? val >= 64 : type == 1) ? "on" : "off");
+        }
         else if (action_continuous(a)) action_value(a, type == 0 ? 0 : val);
         else if (t == 1) { if (type == 1) action_down(a); else action_up(a); }
         else {                                        /* CC as a button: crossing 64 */
@@ -552,11 +618,18 @@ static void midi_bytes(const uint8_t *buf, int r) {
         else if (hi == 0xB0) midi_message(2, ch, g_d[0], g_d[1]);
     }
 }
-void mapping_midi_inject(const uint8_t *b, int n) { midi_bytes(b, n); }
+void mapping_midi_inject(const uint8_t *b, int n) { jog_publish(); fast_bytes(&g_fast_test, b, n); midi_bytes(b, n); }
 
 /* returns the number of MIDI bytes handled (the main loop treats them as input) */
 int mapping_midi_poll(void) {
     double now = now_seconds();
+    jog_publish();
+    static double lat_t;
+    if (dbg_jog() && now - lat_t >= 1.0) {
+        double mean, mx; int nm = deck_jog_latency(&mean, &mx);
+        lat_t = now;
+        if (nm) od2_log("jog: MIDI -> audio thread: %.1f ms mean, %.1f ms max (%d messages, audio block %d)", mean, mx, nm, g_eng.block);
+    }
     if (g_mfd < 0) {
         if (now - g_mscan > 2.0) { g_mscan = now; midi_open(); }
         return 0;

@@ -835,7 +835,9 @@ static int run_test(void) {
     SDL_Init(0);
     { int w = 720, h = 720; env_res(&w, &h); screen_pick(w, h); }
     setup_paths(NULL);
-    engine_open(envi("OD2_RATE", 44100), 512, 1);
+    int blk = envi("OD2_BLOCK", 512);               /* audio block, as in the app (default 512) */
+    if (blk < 16) blk = 16; if (blk > 4096) blk = 4096;
+    engine_open(envi("OD2_RATE", 44100), blk, 1);
     load_settings();
     if (getenv("OD2_SKIN")) ui_legacy_skin(envi("OD2_SKIN", 0), &g_set.skin, &g_set.palette);   /* 1.1 numbers */
     if (getenv("OD2_LOOK")) g_set.skin = envi("OD2_LOOK", 0);
@@ -877,14 +879,14 @@ static int run_test(void) {
     int arr_ch = envi("OD2_ARR_CH", 2);
     FILE *arr = getenv("OD2_WAV_ARR") ? fopen(getenv("OD2_WAV_ARR"), "wb") : NULL;
     if (arr) { char h[44] = {0}; fwrite(h, 1, 44, arr); }
-    float buf[512 * 2]; int16_t s16[512 * 2];
+    static float buf[4096 * 2]; static int16_t s16[4096 * 2];
     double t = 0, next_log = 0; int ci = 0; long frames_out = 0; int silent_blocks = 0, playing_blocks = 0;
     while (t < dur) {
         while (ci < nc && cmds[ci].t <= t) run_cmd(cmds[ci++].c);
         editor_poll();
         mapping_midi_poll();
         static int was_playing[2];
-        engine_render(buf, 512);
+        engine_render(buf, blk);
         for (int k = 0; k < 2; k++) {              /* phase at the moment a deck starts */
             Deck *d = &g_eng.deck[k], *o = &g_eng.deck[!k];
             if (d->playing && !was_playing[k] && o->playing && deck_bpm(d) > 0 && deck_bpm(o) > 0) {
@@ -894,19 +896,19 @@ static int run_test(void) {
             was_playing[k] = d->playing;
         }
         float pk = 0;
-        for (int i = 0; i < 1024; i++) { float v = buf[i]; if (fabsf(v) > pk) pk = fabsf(v); s16[i] = (int16_t)lrintf(v * 32767); }
+        for (int i = 0; i < 2 * blk; i++) { float v = buf[i]; if (fabsf(v) > pk) pk = fabsf(v); s16[i] = (int16_t)lrintf(v * 32767); }
         if (g_eng.deck[0].playing || g_eng.deck[1].playing) { playing_blocks++; if (pk < 1e-4f) silent_blocks++; }
-        if (wav) fwrite(s16, 2, 1024, wav);
+        if (wav) fwrite(s16, 2, (size_t)(2 * blk), wav);
         if (arr) {                                    /* the device-arranged output, OD2_WAV_ARR channels */
-            static float ab[512 * 8]; static int16_t a16[512 * 8];
-            engine_arrange(ab, buf, engine_cue_buffer(), 512, arr_ch);
-            for (int i = 0; i < 512 * arr_ch; i++) a16[i] = (int16_t)lrintf(fmaxf(-1.f, fminf(1.f, ab[i])) * 32767);
-            fwrite(a16, 2, (size_t)512 * arr_ch, arr);
+            static float ab[4096 * 8]; static int16_t a16[4096 * 8];
+            engine_arrange(ab, buf, engine_cue_buffer(), blk, arr_ch);
+            for (int i = 0; i < blk * arr_ch; i++) a16[i] = (int16_t)lrintf(fmaxf(-1.f, fminf(1.f, ab[i])) * 32767);
+            fwrite(a16, 2, (size_t)blk * arr_ch, arr);
         }
-        frames_out += 512;
-        t += 512.0 / g_eng.rate;
-        if (g_fake_on) continuous((float)(512.0 / g_eng.rate));   /* stick tests: run the stick handling */
-        played_update((float)(512.0 / g_eng.rate));
+        frames_out += blk;
+        t += (double)blk / g_eng.rate;
+        if (g_fake_on) continuous((float)((double)blk / g_eng.rate));   /* stick tests: run the stick handling */
+        played_update((float)((double)blk / g_eng.rate));
         if (t >= next_log) {
             next_log += 1;
             Deck *A = &g_eng.deck[0], *B = &g_eng.deck[1];

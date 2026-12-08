@@ -8,14 +8,17 @@
  *   threads        plat_lower_thread (background analysis / library scan)
  *   mode           plat_desktop: 0 when started by the PortMaster launcher
  *   MIDI input     plat_midi_open / plat_midi_read / plat_midi_close
- *                    Linux   ALSA raw-MIDI device files (/dev/snd/midiC*D*)
+ *                    Linux   ALSA raw-MIDI device files (/dev/snd/midiC*D*),
+ *                            read by a small thread of its own
  *                    Windows WinMM (midiIn*), bytes queued from its callback
  *                    macOS   CoreMIDI, every source connected to one port
  *
  * MIDI backends only deliver raw MIDI bytes; parsing, learning and actions
- * are in mapping.c. To add a platform, implement the four plat_midi_*
- * functions (or leave the stubs at the bottom: the app then simply has no
- * MIDI) and the folder helpers.
+ * are in mapping.c. Each backend hands the bytes to mapping_midi_in() on its
+ * own thread as they arrive (jog wheels go straight to the audio thread from
+ * there), then queues them for the UI thread (plat_midi_read). To add a
+ * platform, implement the four plat_midi_* functions (or leave the stubs at
+ * the bottom: the app then simply has no MIDI) and the folder helpers.
  */
 #define _GNU_SOURCE
 #include "od2.h"
@@ -39,6 +42,7 @@
 #else
 #  include <fcntl.h>
 #  include <glob.h>
+#  include <poll.h>
 #  include <unistd.h>
 #  include <sys/resource.h>
 #  include <sys/syscall.h>
@@ -136,7 +140,7 @@ void plat_lower_thread(int niceness) {
 #  define OD2_MIDI_NONE 1                           /* build without MIDI (any platform) */
 #endif
 
-#if !defined(OD2_MIDI_NONE) && (defined(_WIN32) || defined(__APPLE__))
+#if !defined(OD2_MIDI_NONE) && (defined(_WIN32) || defined(__APPLE__) || defined(__linux__))
 #define MQ 4096                                      /* power of two */
 static uint8_t g_mq[MQ];
 static _Atomic unsigned g_mq_w, g_mq_r;
@@ -155,10 +159,16 @@ static int mq_pop(uint8_t *b, int max) {               /* UI thread (single cons
     atomic_store_explicit(&g_mq_r, r, memory_order_release);
     return n;
 }
+static void midi_in(const uint8_t *b, int n) {         /* MIDI thread: bytes as they arrive */
+    mapping_midi_in(b, n);                            /* jog wheels: straight to the decks */
+    mq_push(b, n);                                    /* everything: to the UI thread */
+}
+#if !defined(__linux__)
 static int wants(const char *name) {                  /* OD2_MIDI_DEV: part of a device name */
     const char *f = getenv("OD2_MIDI_DEV");
     return !f || !*f || (name && strstr(name, f));
 }
+#endif
 #endif
 
 #if defined(OD2_MIDI_NONE)
@@ -176,7 +186,7 @@ static void CALLBACK win_midi_cb(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR 
         uint8_t b[3] = { (uint8_t)p1, (uint8_t)(p1 >> 8), (uint8_t)(p1 >> 16) };
         int st = b[0], n = st >= 0xF8 ? 1 : (st & 0xE0) == 0xC0 ? 2 : 3;
         if (st >= 0xF0 && st < 0xF8) n = 1;
-        mq_push(b, n);
+        midi_in(b, n);
     } else if (msg == MIM_CLOSE) atomic_store(&g_m_gone, 1);
 }
 int plat_midi_open(char *name, size_t n) {
@@ -214,7 +224,7 @@ static void mac_notify(const MIDINotification *m, void *ref) {
 static void mac_read(const MIDIPacketList *pl, void *ref, void *src) {
     (void)ref; (void)src;
     const MIDIPacket *p = &pl->packet[0];
-    for (UInt32 i = 0; i < pl->numPackets; i++) { mq_push(p->data, p->length); p = MIDIPacketNext(p); }
+    for (UInt32 i = 0; i < pl->numPackets; i++) { midi_in(p->data, p->length); p = MIDIPacketNext(p); }
 }
 int plat_midi_open(char *name, size_t n) {
     if (!g_mc) {
@@ -254,7 +264,29 @@ void plat_midi_close(void) {
 
 #elif defined(__linux__)
 /* ---- MIDI: Linux (ALSA raw-MIDI device files, no libraries needed) --------------- */
-static int g_mfd = -1;
+/* A small thread sleeps in poll() on the device and wakes the moment bytes come
+ * in, so jog wheels never wait for the next frame. It only touches the fast path
+ * and the byte queue; open / close happen on the UI thread, with the thread stopped. */
+static int g_mfd = -1, g_mforced;
+static SDL_Thread *g_mthread;
+static _Atomic int g_m_quit;
+static int midi_thread(void *arg) {
+    (void)arg;
+    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+    struct pollfd pf = { .fd = g_mfd, .events = POLLIN };
+    uint8_t buf[256];
+    while (!atomic_load(&g_m_quit)) {
+        int r = poll(&pf, 1, 100);                    /* wake every 0.1 s to see g_m_quit */
+        if (r < 0 && errno != EINTR) { atomic_store(&g_m_gone, 1); break; }
+        if (r <= 0) continue;
+        ssize_t n = read(g_mfd, buf, sizeof buf);
+        if (n > 0) { midi_in(buf, (int)n); continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (!g_mforced) { atomic_store(&g_m_gone, 1); break; }   /* EOF / error: device went away */
+        SDL_Delay(10);                                /* OD2_MIDI_DEV (a test pipe): keep reading */
+    }
+    return 0;
+}
 int plat_midi_open(char *name, size_t n) {
     const char *forced = getenv("OD2_MIDI_DEV");
     glob_t gl; memset(&gl, 0, sizeof gl);
@@ -265,13 +297,19 @@ int plat_midi_open(char *name, size_t n) {
     if (path) {
         int fd = open(path, O_RDONLY | O_NONBLOCK);
         if (fd >= 0) {
-            g_mfd = fd; ok = 1;
-            snprintf(name, n, "%s", path);
-            int card = -1; sscanf(path, "/dev/snd/midiC%d", &card);
-            if (card >= 0) {                          /* friendly name from the sound card id */
-                char p[64], id[96] = ""; snprintf(p, sizeof p, "/proc/asound/card%d/id", card);
-                FILE *f = fopen(p, "r");
-                if (f) { if (fgets(id, sizeof id, f)) { id[strcspn(id, "\n")] = 0; snprintf(name, n, "%s", id); } fclose(f); }
+            g_mfd = fd; g_mforced = forced && *forced;
+            atomic_store(&g_mq_r, atomic_load(&g_mq_w)); atomic_store(&g_m_gone, 0); atomic_store(&g_m_quit, 0);
+            g_mthread = SDL_CreateThread(midi_thread, "midi", NULL);
+            if (!g_mthread) { close(fd); g_mfd = -1; }
+            else {
+                ok = 1;
+                snprintf(name, n, "%s", path);
+                int card = -1; sscanf(path, "/dev/snd/midiC%d", &card);
+                if (card >= 0) {                      /* friendly name from the sound card id */
+                    char p[64], id[96] = ""; snprintf(p, sizeof p, "/proc/asound/card%d/id", card);
+                    FILE *f = fopen(p, "r");
+                    if (f) { if (fgets(id, sizeof id, f)) { id[strcspn(id, "\n")] = 0; snprintf(name, n, "%s", id); } fclose(f); }
+                }
             }
         }
     }
@@ -280,12 +318,15 @@ int plat_midi_open(char *name, size_t n) {
 }
 int plat_midi_read(uint8_t *buf, int max) {
     if (g_mfd < 0) return -1;
-    ssize_t r = read(g_mfd, buf, (size_t)max);
-    if (r < 0) return errno == EAGAIN || errno == EINTR ? 0 : -1;
-    if (r == 0) return getenv("OD2_MIDI_DEV") ? 0 : -1;  /* EOF: device went away */
-    return (int)r;
+    int r = mq_pop(buf, max);
+    if (r == 0 && atomic_load(&g_m_gone)) return -1;  /* gone, and everything read */
+    return r;
 }
-void plat_midi_close(void) { if (g_mfd >= 0) close(g_mfd); g_mfd = -1; }
+void plat_midi_close(void) {
+    if (g_mthread) { atomic_store(&g_m_quit, 1); SDL_WaitThread(g_mthread, NULL); g_mthread = NULL; }
+    if (g_mfd >= 0) close(g_mfd);
+    g_mfd = -1;
+}
 
 #else
 /* ---- MIDI: no backend on this platform ------------------------------------------- */

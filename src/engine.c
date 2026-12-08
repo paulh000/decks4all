@@ -493,11 +493,33 @@ static double jog_bend(const Deck *d) {              /* exactly 1 when the jog i
     return 1 + b;
 }
 
+/* OD2_DEBUG_JOG: how long jog counts waited for the audio thread. deck_jog_turn()
+ * stamps them as they arrive (on the MIDI thread, see mapping_midi_in); the block
+ * that takes them compares with the time its callback started. Relaxed atomics,
+ * no waiting; deck_jog_latency() (UI thread) reads and resets the totals. */
+static Uint64 g_cb_t0, g_tick0;                     /* callback start; time origin of the stamps */
+static double g_tick_us;                           /* microseconds per performance-counter tick */
+static _Atomic uint64_t g_jl_sum_us;
+static _Atomic unsigned g_jl_n, g_jl_max_us;
+static void jog_stat_take(Deck *d) {
+    uint64_t t0 = atomic_exchange_explicit(&d->jog_t0, 0, memory_order_relaxed);
+    int nm = atomic_exchange_explicit(&d->jog_tn, 0, memory_order_relaxed);
+    uint64_t ts = atomic_exchange_explicit(&d->jog_tsum, 0, memory_order_relaxed);
+    if (!t0 || nm <= 0 || g_eng.offline) return;
+    double now = (double)(g_cb_t0 - g_tick0);
+    double mean = (now - (double)ts / nm) * g_tick_us, mx = (now - (double)t0) * g_tick_us;
+    atomic_fetch_add_explicit(&g_jl_sum_us, (uint64_t)(mean > 0 ? mean * nm : 0), memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_jl_n, (unsigned)nm, memory_order_relaxed);
+    if (mx > atomic_load_explicit(&g_jl_max_us, memory_order_relaxed)) atomic_store_explicit(&g_jl_max_us, (unsigned)mx, memory_order_relaxed);
+}
+
 static void deck_render(Deck *d, float *o, int n) {
     memset(o, 0, sizeof(float) * 2 * n);
     /* MIDI jog wheel: the counts since the last block, taken before anything can
      * return, so turns made with no track loaded never pile up */
-    jog_smooth(d, atomic_exchange_explicit(&d->jog_counts, 0, memory_order_relaxed), n);
+    int jc = atomic_exchange_explicit(&d->jog_counts, 0, memory_order_relaxed);
+    if (g_eng.jog_stats && (jc || atomic_load_explicit(&d->jog_tn, memory_order_relaxed))) jog_stat_take(d);
+    jog_smooth(d, jc, n);
     Track *t = d->track;
     if (!t || atomic_load_explicit(&t->frames_ready, memory_order_acquire) == 0) return;
     int64_t total = total_frames(t);
@@ -820,6 +842,7 @@ static void gain_stage(Deck *d, float *buf, int n, int audible) {
 
 void engine_render(float *out, int frames) {
     Uint64 t0 = SDL_GetPerformanceCounter();
+    g_cb_t0 = t0;
     float db[SUB * 2];
     /* the fader is smoothed (~12 ms) and its gains ramped per sample, so
      * D-pad steps and fast cuts glide instead of stepping */
@@ -1193,6 +1216,8 @@ int engine_open(int want_rate, int block, int offline) {
     for (int k = 0; k < 2; k++) g_eng.deck[k].g_lin = 1.f;
     g_eng.cue_mix = 0.f; g_eng.cue_level = 0.8f; g_eng.out_channels = 2; g_eng.hp_mix = 1.f; g_eng.hp_auto = 1;
     g_eng.offline = offline;
+    g_eng.jog_stats = getenv("OD2_DEBUG_JOG") != NULL;
+    g_tick0 = SDL_GetPerformanceCounter(); g_tick_us = 1e6 / (double)SDL_GetPerformanceFrequency();
     if (offline) { g_eng.rate = want_rate; g_eng.block = block; g_eng.float_out = 1; fx_setup(); master_kw_init(); return 0; }
 
     SDL_AudioSpec want, have;
@@ -1383,13 +1408,27 @@ void deck_tempo_nudge(Deck *d, double delta) {
     d->tempo = t;
 }
 
-/* MIDI jog wheel (UI side): the counts wait in an atomic until deck_render()
- * takes them at its next block, so neither side ever waits for the other */
+/* MIDI jog wheel: the counts wait in an atomic until deck_render() takes them at
+ * the start of its next block. Called on the MIDI backend's thread as messages
+ * arrive (mapping_midi_in), or on the UI thread by tests; lock-free either way. */
 void deck_jog_turn(Deck *d, int counts) {
     atomic_fetch_add_explicit(&d->jog_counts, counts, memory_order_relaxed);
+    if (g_eng.jog_stats) {
+        uint64_t t = (SDL_GetPerformanceCounter() - g_tick0) | 1, z = 0;
+        atomic_compare_exchange_strong_explicit(&d->jog_t0, &z, t, memory_order_relaxed, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->jog_tsum, t, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->jog_tn, 1, memory_order_relaxed);
+    }
 }
 void deck_jog_touch(Deck *d, int on) {
     atomic_store_explicit(&d->jog_touch, on != 0, memory_order_relaxed);
+}
+int deck_jog_latency(double *mean_ms, double *max_ms) {
+    unsigned n = atomic_exchange_explicit(&g_jl_n, 0, memory_order_relaxed);
+    uint64_t s = atomic_exchange_explicit(&g_jl_sum_us, 0, memory_order_relaxed);
+    unsigned mx = atomic_exchange_explicit(&g_jl_max_us, 0, memory_order_relaxed);
+    *mean_ms = n ? s / 1000.0 / n : 0; *max_ms = mx / 1000.0;
+    return (int)n;
 }
 
 void deck_tempo_reset(Deck *d) {
