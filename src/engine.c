@@ -576,7 +576,11 @@ static void deck_render(Deck *d, float *o, int n) {
         gain = 1.f / (1.f + (float)fabs(speed) / 3.f);
     } else {
         double bend = aj > 0.06f ? 1 + copysign(pow((aj - 0.06) / 0.94, 1.6), j) * 0.10 : 1;
-        speed = (1 + d->tempo) * bend * jog_bend(d) * d->pll;
+        double jb = jog_bend(d);
+        speed = (1 + d->tempo) * bend * jb * d->pll;
+        /* SYNC on: what the nudge moved the deck stays as an offset (as in OpenDeck),
+         * so sync_update() aims at it instead of pulling the deck back */
+        if (jb != 1 && d->sync && deck_has_grid(d)) d->sync_off += speed * (1 - 1 / jb) * n / beat_frames(d);
     }
     d->cur_speed = speed;
 
@@ -678,6 +682,7 @@ static void sync_update(Deck *d, Deck *lead) {
     double e = deck_beat_phase(lead) - deck_beat_phase(d);
     e -= floor(e + 0.5);                                  /* -0.5 .. 0.5 beats */
     d->phase_err = (float)e;
+    if (d->sync_off != 0) { e += d->sync_off; e -= floor(e + 0.5); }   /* aim at the nudged offset */
     double c = e * 0.9;
     if (c > 0.03) c = 0.03; if (c < -0.03) c = -0.03;
     d->pll = 1 + c;
@@ -1268,7 +1273,7 @@ void deck_load(Deck *d, Track *t) {
     d->track = t;
     g_stemmix[d->id].t = NULL; g_stemmix[d->id].epoch |= 0xFFFFFF; /* stems mix cache: next sync wraps and clears (a new track may reuse the old one's address) */
     d->pos = 0; d->cue = 0; d->playing = 0; d->cue_preview = 0;
-    d->loop_on = 0; d->ws_active = 0; d->pll = 1; d->declick = 0; d->play_wait = 0;
+    d->loop_on = 0; d->ws_active = 0; d->pll = 1; d->declick = 0; d->play_wait = 0; d->sync_off = 0;
     if (g_eng.ag_trim_mode != TRIM_STAYS) { d->trim_db = g; d->trim_cur = g; }
     for (int q = 0; q < NSTEMS; q++) {                 /* stems: all back on, unless they stay (Settings > Stems) */
         if (!g_set.stem_keep) { d->stem_vol[q] = 1.f; d->stem_mute[q] = 0; }
@@ -1343,11 +1348,11 @@ void deck_hpf_toggle(Deck *d) {
 
 void deck_sync_toggle(Deck *d) {
     Deck *o = &g_eng.deck[!d->id];
-    if (d->sync) { engine_lock(); d->sync = 0; d->pll = 1; engine_unlock(); msg("DECK %c: SYNC off", 'A' + d->id); return; }
+    if (d->sync) { engine_lock(); d->sync = 0; d->pll = 1; d->sync_off = 0; engine_unlock(); msg("DECK %c: SYNC off", 'A' + d->id); return; }
     if (!deck_has_grid(d) || !deck_has_grid(o)) { msg("SYNC needs both decks analysed"); return; }
     engine_lock();
     o->sync = 0; o->pll = 1;
-    d->sync = 1;
+    d->sync = 1; d->sync_off = 0;
     /* match tempo now and snap the phase if it is clearly off */
     double lead_bpm = o->track->bpm * (1 + o->tempo);
     double r = lead_bpm / d->track->bpm;

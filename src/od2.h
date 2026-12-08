@@ -257,6 +257,7 @@ typedef struct Deck {
     int     play_wait;            /* quantized PLAY armed: starts on the lead deck's beat */
     double  pll;                  /* phase-lock rate correction */
     float   phase_err;            /* beats, for the meter */
+    double  sync_off;             /* beats: jog nudges made while synced, kept as an offset (audio thread) */
 
     /* dsp state, audio thread only */
     Svf     svf;
