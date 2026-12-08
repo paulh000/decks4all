@@ -575,6 +575,8 @@ int         mapping_midi_poll(void);                      /* every frame; bytes 
 const char *mapping_midi_device(void);
 void        mapping_midi_learn(int act);                  /* -1 stops */
 int         mapping_midi_learning(void);
+int         mapping_midi_learn_step(void);                /* jog wheel learn: 1 the full turn, 2 the turn back */
+void        mapping_midi_learn_key(const char *key);          /* tests: learn=A_JOG, no device needed */
 void        midi_bind_text(const MidiBind *m, char *b, size_t n);
 void        mapping_midi_inject(const uint8_t *b, int n);     /* tests */
 void        mapping_midi_in(const uint8_t *b, int n);         /* MIDI backend thread (plat.c): jog fast path */

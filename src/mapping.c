@@ -468,7 +468,8 @@ static uint8_t g_st, g_d[2]; static int g_need, g_have, g_sysex;
 static uint8_t g_ccbtn[16][128];                      /* last CC value, for CC used as a button */
 
 const char *mapping_midi_device(void) { return g_mfd >= 0 ? g_mname : NULL; }
-void mapping_midi_learn(int act) { g_learn = act; }
+static void jog_learn_reset(void);
+void mapping_midi_learn(int act) { g_learn = act; jog_learn_reset(); }
 int  mapping_midi_learning(void) { return g_learn; }
 
 static void midi_open(void) {
@@ -569,19 +570,93 @@ static void jog_log(int a, MidiBind *m, int v) {
                    'A' + ACT[a].deck, v, REL_NAME[m->rel < NREL ? m->rel : REL_TWOS], m->rev ? " reverse" : "", s, whole, m->carry);
 }
 
+/* MIDI learn of a jog wheel finds everything itself: the user turns it one full turn
+ * clockwise, then a little back. The first CC names the control. Turning back moves its
+ * values to the other side of 64 in all three styles, so three in a row there start the
+ * turn back, eight there end it. OpenDeck's encoder_mode() (learn.rs) then picks the style
+ * and the direction from the median of each half (0 and 64 left out): both within 48..80
+ * -> offset64, the high one >= 96 -> twos_complement, else sign_bit; reverse when the
+ * clockwise half decodes negative. (Clockwise alone cannot tell two's complement from
+ * sign-bit: both send 1..63 that way.) The full turn decoded in that style gives the
+ * counts per turn, snapped to a common encoder resolution when within 6 % (no hand turns
+ * exactly one turn). No timing: the same in real time and in tests. */
+static struct { int step, ch, num, side, run, back, recent[3]; int h[2][128]; long sum[NREL]; } g_jl;
+static int jl_median(const int *h) {                          /* -1: none */
+    int n = 0, k = 0;
+    for (int v = 0; v < 128; v++) if (v && v != 64) n += h[v];
+    if (!n) return -1;
+    for (int v = 0; v < 128; v++) if (v && v != 64 && (k += h[v]) > n / 2) return v;
+    return -1;
+}
+static void jl_add(int half, int v, int dir) {                 /* dir -1 takes a value back out */
+    g_jl.h[half][v] += dir;
+    if (half == 0) for (int s = 0; s < NREL; s++) g_jl.sum[s] += dir * rel_steps(s, v);
+}
+static int jl_snap(int n) {
+    static const int R[] = { 64, 96, 100, 120, 128, 192, 200, 240, 256, 300, 360, 400, 480, 500, 512, 600, 720, 800,
+                             960, 1000, 1024, 1200, 1440, 1600, 2000, 2048, 2400, 3000, 3600, 4000, 4096, 4800, 8192 };
+    int best = n, bd = 1 << 30;                                 /* the nearest within 6 %, else as turned */
+    for (size_t i = 0; i < sizeof R / sizeof R[0]; i++) {
+        int dd = abs(n - R[i]);
+        if (dd * 100 <= R[i] * 6 && dd < bd) { bd = dd; best = R[i]; }
+    }
+    return best;
+}
+static void jog_learn(int ch, int num, int v) {
+    if (v == 0 || v == 64) return;                               /* "no movement" in some styles */
+    int side = v > 64;
+    if (g_jl.step == 0) {                                        /* the first CC names the control */
+        memset(&g_jl, 0, sizeof g_jl);
+        g_jl.step = 1; g_jl.ch = ch; g_jl.num = num; g_jl.side = side;
+    }
+    if (ch != g_jl.ch || num != g_jl.num) return;               /* other controls: not this learn */
+    if (g_jl.step == 1) {
+        jl_add(0, v, +1);
+        g_jl.recent[g_jl.run % 3] = v;
+        g_jl.run = side != g_jl.side ? g_jl.run + 1 : 0;
+        if (g_jl.run < 3) return;
+        for (int i = 0; i < 3; i++) { jl_add(0, g_jl.recent[i], -1); jl_add(1, g_jl.recent[i], +1); }   /* those were the turn back */
+        g_jl.step = 2; g_jl.back = 3;
+        return;
+    }
+    jl_add(1, v, +1);
+    if (++g_jl.back < 8) return;
+    /* both halves in: style, direction, counts per turn */
+    int a = jl_median(g_jl.h[0]), b = jl_median(g_jl.h[1]);
+    g_jl.step = 0;
+    if (a < 0 || b < 0 || (a > 64) == (b > 64)) { ui_toast("Turn it one full turn clockwise, then a little back"); return; }
+    int lo = a < b ? a : b, hi = a < b ? b : a;
+    int style = lo >= 48 && hi <= 80 ? REL_OFFSET64 : hi >= 96 ? REL_TWOS : REL_SIGN_BIT;
+    int rev = rel_steps(style, a) < 0;
+    long turned = labs(g_jl.sum[style]);
+    MidiBind keep = g_midi_map[g_learn];
+    for (int x = 1; x < NACT; x++)
+        if (g_midi_map[x].type == 2 && g_midi_map[x].ch == ch && g_midi_map[x].num == num) memset(&g_midi_map[x], 0, sizeof g_midi_map[x]);
+    MidiBind *m = &g_midi_map[g_learn];
+    memset(m, 0, sizeof *m);
+    m->type = 2; m->ch = (uint8_t)ch; m->num = (uint8_t)num; m->rel = (uint8_t)style; m->rev = (uint8_t)rev;
+    m->scale = keep.type ? keep.scale : 0;                       /* learned again: keeps its scale */
+    int pt = turned >= 32 ? jl_snap((int)(turned > 65535 ? 65535 : turned)) : 0;
+    m->per_turn = (uint16_t)(pt ? pt : keep.type ? keep.per_turn : 0);
+    char b2[48]; midi_bind_text(m, b2, sizeof b2);
+    char tn[40] = ""; if (pt && pt != turned) snprintf(tn, sizeof tn, " (turned %ld)", turned);
+    ui_toast("%s -> %s: %s%s, %d per turn%s", b2, action_name(g_learn), REL_NAME[style], rev ? " reverse" : "", m->per_turn ? m->per_turn : 2400, tn);
+    od2_log("mapping: learned %s = cc %d ch %d %s%s, %d counts per turn (the turn gave %ld)", ACT[g_learn].key, num, ch + 1,
+            REL_NAME[style], rev ? " reverse" : "", m->per_turn ? m->per_turn : 2400, turned);
+    g_learn = -1;
+}
+int mapping_midi_learn_step(void) { return g_learn > 0 && action_relative(g_learn) ? (g_jl.step == 2 ? 2 : 1) : 0; }
+static void jog_learn_reset(void) { g_jl.step = 0; }
+void mapping_midi_learn_key(const char *key) { int a = act_by_key(key); if (a) mapping_midi_learn(a); }   /* tests */
+
 static void midi_message(int type, int ch, int num, int val) {
     /* type 1 note on, 0 note off, 2 CC */
+    if (g_learn > 0 && action_relative(g_learn)) { if (type == 2) jog_learn(ch, num, val); return; }   /* a jog wheel is a CC */
     if (g_learn > 0 && (type == 1 || type == 2)) {
-        if (action_relative(g_learn) && type != 2) return;     /* a jog wheel is a CC: keep waiting */
         int t = type == 1 ? 1 : 2;
-        MidiBind keep = g_midi_map[g_learn];
         for (int a = 1; a < NACT; a++)
             if (g_midi_map[a].type == t && g_midi_map[a].ch == ch && g_midi_map[a].num == num) memset(&g_midi_map[a], 0, sizeof g_midi_map[a]);
         memset(&g_midi_map[g_learn], 0, sizeof g_midi_map[g_learn]);
-        if (keep.type && action_relative(g_learn)) {          /* learned again: keep its style and scale */
-            g_midi_map[g_learn].rel = keep.rel; g_midi_map[g_learn].rev = keep.rev; g_midi_map[g_learn].scale = keep.scale;
-            g_midi_map[g_learn].per_turn = keep.per_turn;
-        }
         g_midi_map[g_learn].type = (uint8_t)t; g_midi_map[g_learn].ch = (uint8_t)ch; g_midi_map[g_learn].num = (uint8_t)num;
         char b[48]; midi_bind_text(&g_midi_map[g_learn], b, sizeof b);
         ui_toast("%s -> %s", b, action_name(g_learn));

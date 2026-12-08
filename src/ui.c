@@ -2355,10 +2355,12 @@ static void draw_mapping(void) {
             snprintf(b, sizeof b, "hold SELECT for the SELECT layer   \xC2\xB7   %d s", left);
             text_c(F_SEMI, 15, SCREEN_W / 2, py + 100, DIM, b);
         } else {
-            snprintf(b, sizeof b, "Move a control on %s", md ? md : "your MIDI device");
+            int js = mapping_midi_learn_step();
+            if (js) snprintf(b, sizeof b, js == 1 ? "Turn the jog slowly, one full turn clockwise" : "Now turn it back a little");
+            else snprintf(b, sizeof b, "Move a control on %s", md ? md : "your MIDI device");
             text_c(F_SEMI, 20, SCREEN_W / 2, py + 64, LOOPC, b);
-            text_c(F_SEMI, 15, SCREEN_W / 2, py + 100, DIM, action_relative(a)
-                   ? "turn the jog wheel (a relative CC)   \xC2\xB7   any pad button cancels"
+            text_c(F_SEMI, 15, SCREEN_W / 2, py + 100, DIM, js
+                   ? "it learns the wheel, its style and its counts per turn   \xC2\xB7   any pad button cancels"
                    : "a key / pad (note) or a fader / knob (CC)   \xC2\xB7   any pad button cancels");
         }
     }
