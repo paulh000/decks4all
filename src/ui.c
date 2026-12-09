@@ -32,7 +32,7 @@ typedef struct {
 } Skin;
 enum { STYLE_FLAT, STYLE_GLOSS, STYLE_BEVEL };
 #define C(r, g, b) { r, g, b, 255 }
-#define NPAL 17
+#define NPAL 18
 static const Skin PAL[NPAL] = {
     /* CLASSIC: the XDJ night look */
     { C(5,6,9), C(14,17,23), C(34,40,51), C(242,244,246), C(139,149,163), C(74,82,96),
@@ -118,12 +118,18 @@ static const Skin PAL[NPAL] = {
       { C(226,40,150), C(140,80,230) }, C(200,0,120), C(0,140,180), C(120,60,220),
       C(255,120,0), C(214,150,0), C(220,30,90), C(20,150,100), C(210,30,120), C(255,204,234), C(0,140,170),
       STYLE_GLOSS },
+    /* ACID: rave-flyer night -- black-violet, acid green and hot magenta decks,
+     * magenta / acid green / chrome waveform, electric blue HPF */
+    { C(12,4,24), C(34,14,58), C(74,36,112), C(246,240,255), C(186,158,216), C(112,84,148),
+      { C(121,247,82), C(226,50,245) }, C(226,50,245), C(121,247,82), C(246,240,255),
+      C(255,150,30), C(250,206,64), C(255,52,64), C(80,255,140), C(232,28,120), C(64,24,124), C(90,120,255) },
 };
 static const char *PAL_NAMES[NPAL] = { "CLASSIC", "NEON", "DAYLIGHT", "CANDY", "RETRO", "BOOTH", "SAKURA", "SKY", "TEAL",
-                                       "PLUM", "SLATE", "NEON", "CANDY", "OCEAN", "MEADOW", "NEON NIGHT", "CANDY BUBBLE" };
-/* each skin's palettes, in Settings order (-1 ends a list) */
+                                       "PLUM", "SLATE", "NEON", "CANDY", "OCEAN", "MEADOW", "NEON NIGHT", "CANDY BUBBLE",
+                                       "ACID" };
+/* each skin's palettes, in Settings order (-1 ends a list shorter than its row) */
 static const int SKIN_PAL[NSKINS][8] = {
-    { 0, 1, 2, 3, 4, 5, 6, -1 },          /* REGULAR: the flat ones */
+    { 0, 1, 2, 3, 4, 5, 6, 17 },          /* REGULAR: the flat ones (a full row) */
     { 8, 9, 10, 11, 12, -1 },             /* DESKTOP 95 */
     { 7, 13, 14, 15, 16, -1 },            /* FRUTIGER AERO */
 };
@@ -140,6 +146,7 @@ static const WaveSet WAVES[NWAVESETS] = {
     { "OCEAN", C(0,80,220), C(0,200,170), C(255,140,60) },
     { "SUNSET", C(150,50,230), C(255,90,40), C(255,220,60) },
     { "FIRE & ICE", C(235,30,40), C(255,255,255), C(0,190,255) },
+    { "ACID", C(226,50,245), C(121,247,82), C(246,240,255) },
 };
 #undef C
 int ui_palette_count(int skin) {
