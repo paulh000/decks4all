@@ -1836,6 +1836,7 @@ static void run_cmd(const char *c) {
         else if (IS("rev")) deck_perform(d,ACT_REV_TOGGLE,1);
         else if (IS("sliprev")) deck_perform(d,ACT_SLIP_REV,v!=0);
         else if (IS("slip")) deck_perform(d,ACT_SLIP,1);
+        else if (IS("vinyl")) deck_perform(d,ACT_VINYL,1);
         else if (IS("roll")) deck_perform(d,ACT_ROLL,1);
         else if (IS("rollup")) deck_perform(d,ACT_ROLL,0);
         else if (IS("in")) deck_perform(d,ACT_LOOP_IN,1);
@@ -2160,8 +2161,14 @@ static int run_test(void) {
     if (arr) { char h[44] = {0}; fwrite(h, 1, 44, arr); }
     static float buf[4096 * 2]; static int16_t s16[4096 * 2];
     double t = 0, next_log = 0; int ci = 0; long frames_out = 0; int silent_blocks = 0, playing_blocks = 0;
+    const char *wallm = getenv("OD2_TEST_WALL");     /* "mac44": callbacks as a Mac runs 512 @ 44.1 kHz */
+    long blk_k = 0;
     while (t < dur) {
-        while (ci < nc && cmds[ci].t <= t) run_cmd(cmds[ci++].c);
+        double wall = t;                              /* the wall clock this block is rendered at */
+        if (wallm && !strcmp(wallm, "mac44")) wall = ceil(blk_k * (double)blk / g_eng.rate / 0.0106667 - 1e-9) * 0.0106667;
+        blk_k++;
+        while (ci < nc && cmds[ci].t <= wall) { engine_test_stamp(cmds[ci].t); run_cmd(cmds[ci++].c); }   /* MIDI: stamped */
+        engine_test_wall(wall);
         if (g_ui.relayout) {                           /* Text size changed in Settings */
             g_ui.relayout = 0; screen_pick(g_phys_w, g_phys_h);
             if (g_shot_r) ui_init(g_shot_r);           /* the shot surface fits any Text size */
@@ -2181,7 +2188,9 @@ static int run_test(void) {
         }
         float pk = 0;
         for (int i = 0; i < 2 * blk; i++) { float v = buf[i]; if (fabsf(v) > pk) pk = fabsf(v); s16[i] = (int16_t)lrintf(v * 32767); }
-        if (g_eng.deck[0].playing || g_eng.deck[1].playing) { playing_blocks++; if (pk < 1e-4f) silent_blocks++; }
+        int aud = 0;                               /* a deck held still under the hand is silent on purpose */
+        for (int k = 0; k < 2; k++) aud |= g_eng.deck[k].playing && !deck_jog_held(&g_eng.deck[k]);
+        if (aud) { playing_blocks++; if (pk < 1e-4f) silent_blocks++; }
         g_silent_seen = silent_blocks;
         for (int i = 0; i < blk && want_clicks; i++)  /* a click: the sound's 3rd difference jumps */
             for (int c = 0; c < 2; c++) {

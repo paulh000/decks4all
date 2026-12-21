@@ -844,14 +844,21 @@ static uint64_t bind_pack(const MidiBind *m) {
 }
 static void jog_publish(void) {                  /* UI thread, every frame: bindings and modes may change */
     for (int k = 0; k < 2; k++) g_jog_local[k] = !remote_library_client() && !(k && layout_single_deck());
+    int any = 0;
     for (int i = 0; i < 6; i++) {
         int a = JOG_ACT[i];
-        atomic_store_explicit(&g_jog_bind[i], g_jog_local[action_deck(a)] ? bind_pack(&g_midi_map[a]) : 0, memory_order_release);
+        uint64_t w = g_jog_local[action_deck(a)] ? bind_pack(&g_midi_map[a]) : 0;
+        if (w || (i >= 4 && pad_count(a) > 0)) any = 1;   /* a wheel, or a touch (MIDI or a button) */
+        atomic_store_explicit(&g_jog_bind[i], w, memory_order_release);
     }
     for (int k = 0; k < 2; k++) {                /* counts per turn: the wheel that is mapped */
         const MidiBind *m = &g_midi_map[JOG_ACT[k]], *m64 = &g_midi_map[JOG_ACT[2 + k]];
         atomic_store_explicit(&g_eng.deck[k].jog_per_turn, m->type ? m->per_turn : m64->per_turn, memory_order_relaxed);
+        int ta = JOG_ACT[4 + k];                 /* a touch sensor (or a button) for it: VINYL needs no stand-in */
+        atomic_store_explicit(&g_eng.deck[k].jog_touch_bound, g_midi_map[ta].type != 0 || pad_count(ta) > 0, memory_order_relaxed);
     }
+    if (!any) for (int k = 0; k < 2; k++) atomic_store_explicit(&g_eng.deck[k].jog_counts, 0, memory_order_relaxed);   /* none left over */
+    atomic_store_explicit(&g_eng.jog_on, any, memory_order_relaxed);
 }
 typedef struct { uint8_t st, d[2]; int need, have, sysex; float carry[4]; } MidiFast;
 static MidiFast g_fast_dev, g_fast_test;     /* the backend's thread / tests (UI thread) */
@@ -956,13 +963,14 @@ void mapping_midi_inject(const uint8_t *b, int n) { jog_publish(); fast_bytes(&g
 /* returns the number of MIDI bytes handled (the main loop treats them as input) */
 int mapping_midi_poll(void) {
     double now = now_seconds();
-    jog_publish();
+    static double pub_t;                         /* bindings change only by hand: 50 times a second is plenty */
+    if (now - pub_t >= 0.02 || now < pub_t) { pub_t = now; jog_publish(); }
     static double lat_t;
     if (dbg_jog() && now - lat_t >= 1.0) {
         double mean, mx; int nm = deck_jog_latency(&mean, &mx);
         lat_t = now;
-        if (nm) od2_log("jog: MIDI -> audio thread: %.1f ms mean, %.1f ms max (%d messages, audio block %d)",
-                        mean, mx, nm, g_eng.block);
+        if (nm) od2_log("jog: MIDI -> audio thread: %.1f ms mean, %.1f ms max (%d messages, audio block %d); a scratch follows %.1f ms behind",
+                        mean, mx, nm, g_eng.block, deck_jog_delay_ms());
     }
     if (g_mfd < 0) {
         if (now - g_mscan > 2.0) { g_mscan = now; midi_open(); }
