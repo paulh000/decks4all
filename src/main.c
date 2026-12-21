@@ -945,7 +945,8 @@ static void mapping_menu_press(int b) {
         if (act == 0) {
             if (!g_ui.map_confirm) { g_ui.map_confirm = 1; ui_toast("Press A again to restore the default mapping"); break; }
             mapping_defaults(); g_ui.map_confirm = 0; ui_toast("DEFAULT MAPPING RESTORED");
-        } else if (action_continuous(act)) ui_toast("For a MIDI fader / knob: press X, then move it");
+        } else if (action_relative(act)) ui_toast("For a MIDI jog wheel: press X, then turn it");
+        else if (action_continuous(act)) ui_toast("For a MIDI fader / knob: press X, then move it");
         else { g_ui.map_wait = 1; g_ui.map_wait_until = SDL_GetTicks() + 6000; }
         break;
     case B_X:
@@ -1533,7 +1534,7 @@ static void continuous(float dt) {
             if (fabsf(y) < 0.2f) g_mix_detent[k] = 0;
             if (fabsf(x) >= fabsf(y)) d->jog = x;
             else { d->jog = 0; mixmode_stick(d, k, reach_scale(k * 2 + 1, y), dt); }
-            if (!d->jog) d->jog = mapping_jog(k);
+            if (!d->jog) d->jog = mapping_jog_feed(k);
             ftarget = g_midi_fx[k];                        /* a MIDI FX knob still works */
         } else {
             if (layout_single_deck()) {
@@ -1549,7 +1550,7 @@ static void continuous(float dt) {
             }
             if (fabsf(x) >= fabsf(y)) { d->jog = x; }
             else { d->jog = 0; if (!g_set.hc_mode[k]) ftarget = -reach_scale(k * 2 + 1, y); }
-            if (!d->jog) d->jog=mapping_jog(k);
+            if (!d->jog) d->jog=mapping_jog_feed(k);
             if (ftarget == 0) ftarget = g_midi_fx[k];          /* a MIDI FX knob, when the stick rests */
         }
         /* the two effects are independent: a locked one holds (everywhere), the

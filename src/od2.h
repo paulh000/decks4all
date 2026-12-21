@@ -321,6 +321,12 @@ typedef struct Deck {
     int     keylock;
 
     float   jog;                  /* stick, -1..1 */
+    _Atomic int jog_counts;       /* MIDI jog wheel: counts added by the MIDI thread, taken by the audio thread */
+    _Atomic int jog_touch;        /* MIDI jog wheel: the platter is touched (JOG TOUCH held) */
+    float   jog_v1, jog_v2;       /* audio thread: platter speed in counts/s, two smoothing stages */
+    _Atomic uint64_t jog_t0, jog_tsum;  /* OD2_DEBUG_JOG: arrival time of the oldest counts not taken yet, */
+    _Atomic int jog_tn;                 /* and of all of them (sum, count), for the latency log */
+    _Atomic int jog_per_turn;     /* MIDI jog wheel: counts per turn (mapping per_turn=; 0 = 2400) */
     _Atomic int spin_req;         /* UI: bump to start a backspin (playing decks only) */
     int     spin_seen, spin;      /* audio thread: last request handled, spin running */
     float   spin_t, spin_v0;      /* seconds into the spin, speed it started from */
@@ -345,6 +351,7 @@ typedef struct Deck {
     int     play_wait;            /* quantized PLAY armed: starts on the lead deck's beat */
     double  pll;                  /* phase-lock rate correction */
     float   phase_err;            /* beats, for the meter */
+    double  sync_off;             /* beats: jog nudges made while synced, kept as an offset (audio thread) */
 
     /* dsp state, audio thread only */
     Svf     svf;
@@ -400,6 +407,7 @@ typedef struct Engine {
     float   master_vu;
     _Atomic int underruns;
     double  cb_load;              /* callback time / block time */
+    int     jog_stats;            /* OD2_DEBUG_JOG: measure MIDI jog -> audio latency */
     /* offline rendering */
     int     offline;
     /* settings */
@@ -484,6 +492,9 @@ void    deck_loop_toggle(Deck *d);
 void    deck_loop_scale(Deck *d, float factor);
 void    deck_keylock_toggle(Deck *d);
 void    deck_tempo_nudge(Deck *d, double delta);    /* user tempo change */
+void    deck_jog_turn(Deck *d, int counts);         /* MIDI jog wheel turned (2400 counts = one turn); any thread */
+void    deck_jog_touch(Deck *d, int on);            /* MIDI jog wheel: platter touched / let go; any thread */
+int     deck_jog_latency(double *mean_ms, double *max_ms);  /* OD2_DEBUG_JOG: since the last call; messages */
 void    deck_tempo_reset(Deck *d);
 void    deck_beat_jump(Deck *d, double beats);
 void    deck_seek_seconds(Deck *d, double s);
@@ -731,9 +742,17 @@ enum {
     ACT_SHIFT_DOWN, ACT_SHIFT_UP, ACT_SHIFT_RESET, ACT_REV_TOGGLE, ACT_SLIP_REV,
     ACT_A_JOG, ACT_B_JOG, ACT_A_JOG64, ACT_B_JOG64,
     ACT_MIX_MODE,
+    ACT_A_JOG_TOUCH, ACT_B_JOG_TOUCH,                     /* jog wheels: the platter touch (buttons) */
     NACT
 };
-typedef struct { uint8_t type, ch, num; } MidiBind;      /* type 0 none, 1 note, 2 CC */
+/* relative CC styles (jog wheels), decoded exactly as OpenDeck does */
+enum { REL_TWOS, REL_OFFSET64, REL_SIGN_BIT, NREL };    /* 1..63 up, 127..65 down / 64 = rest / bit 6 = down */
+typedef struct {
+    uint8_t type, ch, num;        /* type 0 none, 1 note, 2 CC */
+    uint8_t rel, rev;             /* relative actions: REL_* style, direction reversed */
+    float   scale, carry;         /* relative actions: counts per step (0 = 1), fraction not sent yet */
+    uint16_t per_turn;            /* jog wheels: the controller's counts per turn (0 = 2400) */
+} MidiBind;
 /* four pad layers: plain, SELECT held, START held, FN held (handhelds with an
  * FN key; TAB on a keyboard) */
 enum { LAYER_PLAIN, LAYER_SELECT, LAYER_START, LAYER_FN, NLAYERS };
@@ -744,7 +763,8 @@ extern MidiBind g_midi_map[NACT];
 extern float    g_midi_fx[2];                             /* MIDI FX knobs, -1..1 */
 const char *action_name(int act);
 int         action_deck(int act);                         /* 0 A, 1 B, -1 neither */
-int         action_continuous(int act);
+int         action_continuous(int act);                   /* 1 MIDI fader / knob, 2 relative (jog) */
+int         action_relative(int act);                     /* a relative MIDI encoder (jog wheel) */
 void        mapping_defaults(void);
 void        mapping_load(const char *data_dir);
 void        mapping_save(void);
@@ -762,6 +782,9 @@ void        mapping_midi_learn(int act);                  /* -1 stops */
 int         mapping_midi_learning(void);
 void        midi_bind_text(const MidiBind *m, char *b, size_t n);
 void        mapping_midi_inject(const uint8_t *b, int n);     /* tests */
+void        mapping_midi_in(const uint8_t *b, int n);         /* MIDI backend thread (plat.c): jog fast path */
+float       mapping_jog_feed(int k);                      /* the MIDI wheel as a stick, when the engine is not
+                                                             fed directly (a remote client); else 0 */
 
 /* ---- UI (ui.c) --------------------------------------------------------- */
 typedef struct {

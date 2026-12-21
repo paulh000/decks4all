@@ -536,10 +536,61 @@ static void shift_render(Deck *d,float *out,int n,double stretch,double ratio) {
 
 /* ---- one deck, one sub-block ------------------------------------------- */
 
+/* MIDI jog nudge (CDJ style): while playing, the speed the platter turns at bends
+ * the playback speed. That speed is smoothed by two stages of JOG_TAU (MIDI
+ * arrives in bursts, once per frame); each stage keeps the total, so a turn always
+ * moves the music by the same amount however fast it was made: JOG_NUDGE seconds
+ * per turn of JOG_PER_TURN counts. Paused, the platter starts again from rest. */
+#define JOG_TAU      0.03f        /* seconds, each smoothing stage */
+#define JOG_PER_TURN 2400.0       /* counts per turn at scale 1 (ADK-1000: 600 pulses x 4) */
+#define JOG_NUDGE    0.10         /* seconds the music moves for one turn */
+#define JOG_BEND_MAX 0.50         /* the nudge never changes the speed by more than this */
+static void jog_smooth(Deck *d, int counts, int n) {
+    if (!d->playing) { d->jog_v1 = d->jog_v2 = 0; return; }
+    float a = (float)n / g_eng.rate / JOG_TAU;
+    d->jog_v1 += (float)counts / JOG_TAU - d->jog_v1 * a;
+    d->jog_v2 += (d->jog_v1 - d->jog_v2) * a;
+    if (fabsf(d->jog_v1) + fabsf(d->jog_v2) < 1e-3f) d->jog_v1 = d->jog_v2 = 0;   /* at rest: exact, no denormals */
+}
+static int jog_per_turn(Deck *d) {                  /* the controller's counts per turn (mapping) */
+    int pt = atomic_load_explicit(&d->jog_per_turn, memory_order_relaxed);
+    return pt > 0 ? pt : (int)JOG_PER_TURN;
+}
+static double jog_bend(Deck *d) {                    /* exactly 1 when the jog is at rest */
+    double b = JOG_NUDGE * d->jog_v2 / jog_per_turn(d);
+    if (b > JOG_BEND_MAX) b = JOG_BEND_MAX; if (b < -JOG_BEND_MAX) b = -JOG_BEND_MAX;
+    return 1 + b;
+}
+
+/* OD2_DEBUG_JOG: how long jog counts waited for the audio thread. deck_jog_turn()
+ * stamps them as they arrive (on the MIDI thread, see mapping_midi_in); the block
+ * that takes them compares with the time its callback started. Relaxed atomics,
+ * no waiting; deck_jog_latency() (UI thread) reads and resets the totals. */
+static Uint64 g_cb_t0, g_tick0;                     /* callback start; time origin of the stamps */
+static double g_tick_us;                           /* microseconds per performance-counter tick */
+static _Atomic uint64_t g_jl_sum_us;
+static _Atomic unsigned g_jl_n, g_jl_max_us;
+static void jog_stat_take(Deck *d) {
+    uint64_t t0 = atomic_exchange_explicit(&d->jog_t0, 0, memory_order_relaxed);
+    int nm = atomic_exchange_explicit(&d->jog_tn, 0, memory_order_relaxed);
+    uint64_t ts = atomic_exchange_explicit(&d->jog_tsum, 0, memory_order_relaxed);
+    if (!t0 || nm <= 0 || g_eng.offline) return;
+    double now = (double)(g_cb_t0 - g_tick0);
+    double mean = (now - (double)ts / nm) * g_tick_us, mx = (now - (double)t0) * g_tick_us;
+    atomic_fetch_add_explicit(&g_jl_sum_us, (uint64_t)(mean > 0 ? mean * nm : 0), memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_jl_n, (unsigned)nm, memory_order_relaxed);
+    if (mx > atomic_load_explicit(&g_jl_max_us, memory_order_relaxed)) atomic_store_explicit(&g_jl_max_us, (unsigned)mx, memory_order_relaxed);
+}
+
 static void slip_start(Deck *,int);
 static void slip_end(Deck *,int);
 static void deck_render(Deck *d, float *o, int n) {
     memset(o, 0, sizeof(float) * 2 * n);
+    /* MIDI jog wheel: the counts since the last block, taken before anything can
+     * return, so turns made with no track loaded never pile up */
+    int jc = atomic_exchange_explicit(&d->jog_counts, 0, memory_order_relaxed);
+    if (g_eng.jog_stats && (jc || atomic_load_explicit(&d->jog_tn, memory_order_relaxed))) jog_stat_take(d);
+    jog_smooth(d, jc, n);
     Track *t = d->track;
     if (!t || atomic_load_explicit(&t->frames_ready, memory_order_acquire) == 0) return;
     int64_t total = total_frames(t);
@@ -601,7 +652,11 @@ static void deck_render(Deck *d, float *o, int n) {
         gain = 1.f / (1.f + (float)fabs(speed) / 3.f);
     } else {
         double bend = aj > 0.06f ? 1 + copysign(pow((aj - 0.06) / 0.94, 1.6), j) * 0.10 : 1;
-        speed = (1 + d->tempo) * bend * d->pll;
+        double jb = jog_bend(d);
+        speed = (1 + d->tempo) * bend * jb * d->pll;
+        /* SYNC on: what the nudge moved the deck stays as an offset (as in OpenDeck),
+         * so sync_update() aims at it instead of pulling the deck back */
+        if (jb != 1 && d->sync && deck_has_grid(d)) d->sync_off += speed * (1 - 1 / jb) * n / beat_frames(d);
     }
     if (d->reverse && !dvs) speed=-fabs(speed);
     d->cur_speed = speed;
@@ -716,6 +771,7 @@ static void sync_update(Deck *d, Deck *lead) {
     double e = phase - deck_beat_phase(d);
     e -= floor(e + 0.5);                                  /* -0.5 .. 0.5 beats */
     d->phase_err = (float)e;
+    if (d->sync_off != 0) { e += d->sync_off; e -= floor(e + 0.5); }   /* aim at the nudged offset */
     double c = e * 0.9;
     if (c > 0.03) c = 0.03; if (c < -0.03) c = -0.03;
     d->pll = 1 + c;
@@ -892,6 +948,7 @@ static int preview_route(void) {
 
 void engine_render(float *out, int frames) {
     Uint64 t0 = SDL_GetPerformanceCounter();
+    g_cb_t0 = t0;
     static int remote_sync_seen;
     const int split=split_decks(g_eng.out_mode);
     /* A connected dual controller has no local audio owner. Skip duplicate
@@ -1410,6 +1467,8 @@ int engine_open(int want_rate, int block, int offline) {
     for (int k = 0; k < 2; k++) g_eng.deck[k].g_lin = 1.f;
     g_eng.cue_mix = 0.f; g_eng.cue_level = 0.8f; g_eng.out_channels = 2; g_eng.hp_mix = 1.f; g_eng.hp_auto = 1;
     g_eng.offline = offline;
+    g_eng.jog_stats = getenv("OD2_DEBUG_JOG") != NULL;
+    g_tick0 = SDL_GetPerformanceCounter(); g_tick_us = 1e6 / (double)SDL_GetPerformanceFrequency();
     if (offline) { g_eng.rate = want_rate; g_eng.block = block; g_eng.float_out = 1; fx_setup(); master_kw_init(); return 0; }
 
     SDL_AudioSpec want, have;
@@ -1474,7 +1533,7 @@ void deck_load(Deck *d, Track *t) {
     g_stemmix[d->id].t = NULL; g_stemmix[d->id].epoch |= 0xFFFFFF; /* stems mix cache: next sync wraps and clears (a new track may reuse the old one's address) */
     d->pos = 0; d->cue = 0; d->playing = 0; d->cue_preview = 0;
     memcpy(d->hotcue, hc, sizeof hc);
-    d->loop_on = 0; d->ws_active = 0; d->pll = 1; d->declick = 0; d->play_wait = 0;
+    d->loop_on = 0; d->ws_active = 0; d->pll = 1; d->declick = 0; d->play_wait = 0; d->sync_off = 0;
     if (g_eng.ag_trim_mode != TRIM_STAYS) { d->trim_db = g; d->trim_cur = g; }
     for (int q = 0; q < NSTEMS; q++) {                 /* stems: all back on, unless they stay (Settings > Stems) */
         if (!g_set.stem_keep) { d->stem_vol[q] = 1.f; d->stem_mute[q] = 0; }
@@ -1614,11 +1673,11 @@ void deck_sync_toggle(Deck *d) {
         msg("Beat sync %s",d->sync ? "ON" : "OFF"); return;
     }
     Deck *o = &g_eng.deck[!d->id];
-    if (d->sync) { engine_lock(); d->sync = 0; d->pll = 1; engine_unlock(); msg("DECK %c: SYNC off", 'A' + d->id); return; }
+    if (d->sync) { engine_lock(); d->sync = 0; d->pll = 1; d->sync_off = 0; engine_unlock(); msg("DECK %c: SYNC off", 'A' + d->id); return; }
     if (!deck_has_grid(d) || !deck_has_grid(o)) { msg("SYNC needs both decks analysed"); return; }
     engine_lock();
     o->sync = 0; o->pll = 1;
-    d->sync = 1;
+    d->sync = 1; d->sync_off = 0;
     /* match tempo now and snap the phase if it is clearly off */
     double lead_bpm = o->track->bpm * (1 + o->tempo);
     double r = lead_bpm / d->track->bpm;
@@ -1681,6 +1740,29 @@ void deck_tempo_nudge(Deck *d, double delta) {
     double t = d->tempo + delta;
     if (t > d->range) t = d->range; if (t < -d->range) t = -d->range;
     d->tempo = t;
+}
+
+/* MIDI jog wheel: the counts wait in an atomic until deck_render() takes them at
+ * the start of its next block. Called on the MIDI backend's thread as messages
+ * arrive (mapping_midi_in), or on the UI thread by tests; lock-free either way. */
+void deck_jog_turn(Deck *d, int counts) {
+    atomic_fetch_add_explicit(&d->jog_counts, counts, memory_order_relaxed);
+    if (g_eng.jog_stats) {
+        uint64_t t = (SDL_GetPerformanceCounter() - g_tick0) | 1, z = 0;
+        atomic_compare_exchange_strong_explicit(&d->jog_t0, &z, t, memory_order_relaxed, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->jog_tsum, t, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->jog_tn, 1, memory_order_relaxed);
+    }
+}
+void deck_jog_touch(Deck *d, int on) {
+    atomic_store_explicit(&d->jog_touch, on != 0, memory_order_relaxed);
+}
+int deck_jog_latency(double *mean_ms, double *max_ms) {
+    unsigned n = atomic_exchange_explicit(&g_jl_n, 0, memory_order_relaxed);
+    uint64_t s = atomic_exchange_explicit(&g_jl_sum_us, 0, memory_order_relaxed);
+    unsigned mx = atomic_exchange_explicit(&g_jl_max_us, 0, memory_order_relaxed);
+    *mean_ms = n ? s / 1000.0 / n : 0; *max_ms = mx / 1000.0;
+    return (int)n;
 }
 
 void deck_tempo_reset(Deck *d) {

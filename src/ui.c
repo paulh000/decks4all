@@ -2116,6 +2116,7 @@ static const struct { int a1, a2; const char *pair, *n1, *n2; } HINT_GLOB[] = {
     { ACT_ZOOM_IN, ACT_ZOOM_OUT, "zoom", "zoom +", "zoom -" },
     { ACT_QUANTIZE, 0, NULL, "quantize", NULL },
     { ACT_MIX_MODE, 0, NULL, "mixer mode", NULL },
+    { ACT_A_JOG_TOUCH, ACT_B_JOG_TOUCH, "touch", "touch A", "touch B" },
 };
 
 static int btn_for(int layer, int act) {           /* first button with this action, -1 none */
