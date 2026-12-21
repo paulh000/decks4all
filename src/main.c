@@ -1957,6 +1957,7 @@ static void run_cmd(const char *c) {
         g_d3_max = 0;
     }
     else if (IS("dropouts")) check(g_silent_seen <= (int)v, "silent blocks while playing so far: %d (at most %d)", g_silent_seen, (int)v);
+    else if (IS("learn")) mapping_midi_learn_key(eq + 1);       /* learn=A_JOG: MIDI learn, no device needed */
     else if (IS("sleep")) {                           /* sleep=S: wait S real seconds, still reading MIDI */
         double end = now_seconds() + v;
         while (now_seconds() < end) { mapping_midi_poll(); SDL_Delay(2); }

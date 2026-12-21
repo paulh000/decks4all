@@ -18,6 +18,8 @@
 # the record's own speed (one turn per 1.8 s), key lock on and off, scale, reverse,
 # per_turn, a 128-frame block. Nudge: a quarter turn moves the music 25 ms. Search:
 # a paused deck turned without touch moves and stays, and PLAY goes on from there.
+# Learn: one full turn clockwise and a little back finds the wheel, its style, its
+# direction and its counts per turn (offset64 wheels go to Kim's A_JOG64).
 BIN=${1:-build/decks4all.host}
 TONE=$PWD/build/test_tone.wav
 OUT=build/jogtest
@@ -147,6 +149,36 @@ search2="${search%%,2:A.moved*}"
 play=$(awk 'BEGIN { T = 512 / 44100; kp = 216; kc = 301
     printf "%.6f:A.play,%.6f:A.moved=%.3f/0.5", (kp - 0.5) * T, (kc - 0.5) * T, 225 + (kc - kp) * T * 1000 }')
 run "search, then PLAY goes on from there" "midi cc 1 16 A_JOG" "$search2,$play" 3.6
+
+# MIDI learn finds the wheel itself: one full turn clockwise, then a little back -> the
+# control, its style, its direction and its counts per turn (snapped to a common
+# resolution within 6 %: no hand turns exactly one turn; otherwise kept as turned)
+# learn NAME STYLE COUNTS_IN_THE_TURN REVERSED EXPECTED_LOG_TEXT [ACTION]
+learn() {
+    s=$(awk -v style="$2" -v n="$3" -v rev="$4" -v act="${6:-A_JOG}" '
+    function enc(s) { if (style == "offset64") return 64 + s; if (style == "sign_bit") return s > 0 ? s : 64 - s; return s < 0 ? s + 128 : s }
+    BEGIN {
+        per = int((n + 299) / 300); sign = rev ? -1 : 1; t = 0.1; sent = 0; s = "0.05:learn=" act
+        while (sent < n) { c = n - sent < per ? n - sent : per; sent += c; t += 0.001; s = s sprintf(",%.4f:midi=B0_10_%02X", t, enc(sign * c)) }
+        t += 0.05
+        for (i = 0; i < 10; i++) { t += 0.001; s = s sprintf(",%.4f:midi=B0_10_%02X", t, enc(-sign * 2)) }   # a little back
+        print s }')
+    d="$OUT/$1"; mkdir -p "$d"; : > "$d/mapping.conf"
+    OD2_TEST=1 SDL_VIDEODRIVER=dummy OD2_DATA="$PWD/$d" OD2_MIDI_DEV=__none__ OD2_SECONDS=2 OD2_SCRIPT="$s" "$BIN" > "$d/log.txt" 2>&1
+    if grep -q "mapping: learned $5" "$d/log.txt"; then
+        pass=$((pass + 1)); printf '  ok    %-44s %s\n' "$1" "$(grep -o 'learned [AB]_JOG.*' "$d/log.txt")"
+    else
+        fail=$((fail + 1)); printf '  FAIL  %-44s expected "%s", got: %s\n' "$1" "$5" "$(grep -o 'learned.*' "$d/log.txt" || echo nothing)"
+    fi
+}
+learn "learn: 2400 per turn, two's complement" twos_complement 2400 0 "A_JOG = cc 16 ch 1 twos_complement, 2400 counts per turn"
+learn "learn: 720 per turn, offset64 -> A_JOG64" offset64 720 0 "A_JOG64 = cc 16 ch 1 offset64, 720 counts per turn"
+learn "learn: 128 per turn, sign-bit" sign_bit 128 0 "A_JOG = cc 16 ch 1 sign_bit, 128 counts per turn"
+learn "learn: 4096 per turn, reversed" twos_complement 4096 1 "A_JOG = cc 16 ch 1 twos_complement reverse, 4096 counts per turn"
+learn "learn: 360 per turn, sign-bit reversed" sign_bit 360 1 "A_JOG = cc 16 ch 1 sign_bit reverse, 360 counts per turn"
+learn "learn: turned 2328 (3 % short) -> 2400" twos_complement 2328 0 "A_JOG = cc 16 ch 1 twos_complement, 2400 counts per turn (the turn gave 2328)"
+learn "learn: 1700 (no common value near)" offset64 1700 0 "A_JOG64 = cc 16 ch 1 offset64, 1700 counts per turn"
+learn "learn deck B (from B_JOG64): two's complement" twos_complement 600 0 "B_JOG = cc 16 ch 1 twos_complement, 600 counts per turn" B_JOG64
 
 echo "jog wheel tests: $pass passed, $fail failed"
 [ $fail -eq 0 ]
