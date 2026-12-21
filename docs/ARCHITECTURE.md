@@ -144,7 +144,7 @@ screenshot test at 720x720 (must be identical) and at 640x480 and
 | `plat_music_dir()` | `~/Music` | `%USERPROFILE%\Music` | `~/Music` |
 | `plat_replace_file()` | `rename()` | `MoveFileEx(REPLACE_EXISTING)` | `rename()` |
 | `plat_lower_thread()` | SDL low priority + `setpriority` | SDL low priority | SDL low priority |
-| MIDI | ALSA raw MIDI files `/dev/snd/midiC*D*` | WinMM `midiIn*`, callback -> byte queue | CoreMIDI, all sources -> one input port -> byte queue |
+| MIDI | ALSA raw MIDI files `/dev/snd/midiC*D*`, a reader thread in `poll()` -> byte queue | WinMM `midiIn*`, callback -> byte queue | CoreMIDI, all sources -> one input port -> byte queue |
 | `plat_fn_open()`, `plat_fn_poll()` | evdev devices that report `KEY_FN` (`/dev/input/event*`, not grabbed) | none | none |
 
 The FN key of handhelds such as the R36 Ultra is `KEY_FN` on an input
@@ -153,7 +153,34 @@ drives the FN layer in `main.c` (TAB on a keyboard does the same).
 
 The MIDI backends only deliver raw bytes (`plat_midi_read`). Parsing
 (running status, sysex, real-time bytes), MIDI learn and actions are in
-`mapping.c`. Build with `-DOD2_NO_MIDI` to leave MIDI out entirely.
+`mapping.c`. Each backend also hands the bytes to `mapping_midi_in()` on
+its own thread as they arrive: the jog wheel fast path (see *MIDI jog
+wheels*). Build with `-DOD2_NO_MIDI` to leave MIDI out entirely.
+
+### MIDI jog wheels
+- **Fast path** (`mapping.c`): the UI thread publishes the jog bindings
+  as atomics (`jog_publish()`, 50 times a second); the MIDI thread decodes
+  jog messages with them (OpenDeck's formulas, `rel_steps()`) and calls
+  `deck_jog_turn()` / `deck_jog_touch()`, which only add to atomics and a
+  lock-free queue of (arrival time, counts). The UI thread still parses
+  every byte (learn, `mapping_jog()`, the `OD2_DEBUG_JOG` log) but leaves
+  the decks alone. Off on a remote client (its wheel goes to the host as
+  a stick value, `mapping_jog_feed()`) and for deck B in single-deck
+  layouts.
+- **Audio thread** (`engine.c`, sections "MIDI jog nudge" and "scratch"):
+  the counts nudge (`jog_smooth()`, `jog_bend()`, `Deck.sync_off` under
+  SYNC); touch, a paused deck turned, or VINYL without a touch sensor
+  start the scratch (`scr_update()` rebuilds the hand's path from the
+  queue and plays it back a short, steady delay behind, `audio_clock()`;
+  `scr_render()` follows it with an alpha-beta filter). All of it sits
+  behind `g_eng.jog_on` (a wheel or touch is mapped) and in functions
+  kept out of `deck_render()`: unused, it costs nothing.
+- **Learn** (`jog_learn()`): one full turn clockwise, then a little back;
+  OpenDeck's `encoder_mode()` on the two halves picks the style and the
+  direction, the full turn gives `per_turn`.
+- **Tests**: `test/jog_test.sh` (run by `make test`) scratches, nudges,
+  searches and learns with scripted MIDI on a sine (`test/tone.c`) and
+  checks positions to 0.01 ms, clicks and dropouts.
 
 **Porting to a new system:** implement the folder helpers and the four
 `plat_midi_*` functions (or use the no-MIDI stubs), add a build target to
@@ -243,7 +270,7 @@ per-user folder on desktops):
 | File | Content |
 |--|--|
 | `settings.conf` | `key=value` settings |
-| `mapping.conf` | `pad plain|select|start BUTTON ACTION`, `fn BUTTON ACTION` (the FN layer: a line of its own, so versions before it skip it) and `midi note|cc CHANNEL NUMBER ACTION` lines |
+| `mapping.conf` | `pad plain|select|start BUTTON ACTION`, `fn BUTTON ACTION` (the FN layer: a line of its own, so versions before it skip it) and `midi note|cc CHANNEL NUMBER ACTION` lines; a jog wheel line may end with its style (`twos_complement`, `offset64`, `sign_bit`), `reverse`, `scale=X`, `per_turn=N` |
 | `cache/*.od2` | analysis per track (BPM, grid, waveform bands), keyed by path + size + mtime |
 | `cache/*.grid` | hand-edited beat grids |
 | `cache/*.stemoff` | stems' offset against their track (seconds), the match, the track's hash |

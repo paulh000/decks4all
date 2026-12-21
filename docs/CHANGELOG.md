@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- **MIDI jog wheels, CDJ style.** A mapped wheel (A_JOG / B_JOG,
+  A_JOG64 / B_JOG64) now moves the music by exactly what it turns:
+  - **Nudge** while playing: 0.1 s of music per turn, at most ±50 %
+    speed, however fast the turn. With SYNC on, the nudge stays as an
+    offset instead of being pulled back.
+  - **Scratch** with the platter's touch sensor (new actions A_JOG_TOUCH /
+    B_JOG_TOUCH, a note or a CC; no default button): the record follows
+    the hand, one turn = 1.8 s of music (33 1/3 rpm), lands exactly where
+    the wheel says, and a still hand is silence. Letting go ramps back to
+    speed in 30 ms; with SLIP on, the music ran on underneath and plays on
+    from there. A wheel without a touch sensor scratches in VINYL mode
+    while it turns, as the stick does.
+  - **Search** while paused: you hear where you are; PLAY goes on from there.
+  - **All three relative styles** (two's complement, offset 64, sign bit),
+    with `reverse`, `scale=` and `per_turn=` words in `mapping.conf`.
+  - **MIDI learn finds the wheel itself:** press X on a wheel row, turn it
+    one slow full turn clockwise, then a little back -- it learns the
+    control, its style, its direction and its counts per turn.
+  - **Lower latency:** jog messages go from the MIDI driver's own thread
+    straight to the audio thread (on Linux a small reader thread wakes the
+    moment the controller sends), instead of waiting for the next screen
+    frame (16 ms, up to 60 ms when idle).
+- Test mode: `OD2_BLOCK`, scripts of up to 2048 commands, and checks that
+  fail the run (`A.mark` / `A.moved=`, `clicks=`, `dropouts=`); `make test`
+  runs 41 jog wheel tests (`test/jog_test.sh`).
+
 ## 1.6.1
 
 - Fixed the Deck B client grid editor in single-deck library sharing. The client now opens the temporary local track copy instead of forwarding the editor to the host.

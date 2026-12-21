@@ -49,10 +49,22 @@ switch between the player and browser.
 | PERFORM 2/2 | Key shift ±1 semitone, reset, reverse, slip reverse and quantize grid |
 
 For a physical MIDI jog wheel, open Button & MIDI mapping. Choose a jog
-wheel row, press X, and turn the wheel. Use 1/127 for two’s complement
-relative CC or 65/63 for a wheel centered at 64. Use the Deck A row for
-the local player in Single Deck, including on the Deck B handheld.
-A wheel nudges during playback and scrubs while paused or in Vinyl mode.
+wheel row, press X, then turn the wheel **one slow full turn clockwise and
+a little back**: decks4all learns the control, how it counts (two’s
+complement 1/127, centred at 64 as 65/63, or sign bit), its direction and
+how many counts one turn sends. Map the platter’s touch sensor to the Jog
+platter TOUCH row (press X, touch the platter). Use the Deck A row for the
+local player in Single Deck, including on the Deck B handheld.
+- Playing: turning nudges (0.1 s of music per turn); with SYNC on, the
+  nudge stays.
+- Touching the platter scratches: the record follows your hand, a still
+  hand is silence, letting go plays on. With SLIP on, the music runs on
+  underneath and continues where it would have been.
+- A wheel without a touch sensor scratches while it turns in Vinyl mode.
+- Paused: turning searches; PLAY goes on from there.
+In `mapping.conf` a wheel line can end with `sign_bit` (or
+`twos_complement`, `offset64`), `reverse`, `scale=0.5` and `per_turn=2400`
+(the counts of one turn; learned for you).
 
 Both titles and covers share the upper left. A stays left, B stays right,
 and the filled letter indicates the local player. The key appears below each
