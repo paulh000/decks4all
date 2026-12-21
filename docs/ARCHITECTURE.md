@@ -274,7 +274,15 @@ No audio or video hardware needed; runs faster than real time.
 `edshift=`, `edbpm=`, `edbeat`, `edzoom=`, `edlog`, `edclose`, `state`, `mixstate` (mixer mode, its selections, faders and EQ),
 `vols`, `bench=FRAMES`. See `run_cmd()` in `main.c`.
 
-`OD2_RES=WxH` picks the screen size in test mode (default 720x720).
+Checks (each logs `check: ... ok` or `FAIL`; any FAIL makes the run exit 1):
+`A.mark` then `A.moved=MS/TOL` (the deck moved MS milliseconds of music since the
+mark, within TOL), `clicks=MAX` (no jump in the sound since the last check: the
+largest 3rd difference of the output; only measured when a script uses it),
+`dropouts=N` (at most N silent blocks while a deck plays). `sleep=S` waits S real
+seconds, still reading MIDI. A script holds up to 2048 commands (64 KB).
+
+`OD2_RES=WxH` picks the screen size in test mode (default 720x720), `OD2_BLOCK`
+the audio block (default 512, as in the app).
 The log ends with `test: N playing blocks, 0 silent (dropouts)`.
 
 ### Screenshot regression (do this before every release)
